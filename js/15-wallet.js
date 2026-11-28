@@ -142,6 +142,31 @@ function currentCategory(c, pool) {
   const st = pool.find(s => s.id === c.statusId) || pool.find(s => s.name === c.status);
   return st ? st.category : 'present';
 }
+// 门禁 1：还有我发出、对方未读的消息（撤回/拍一拍不算）→ 不生成红包
+function hasMyUnread(c) {
+  return (c.messages || []).some(m => m.from === 'me' && m.type !== 'poke' && !m.recalled && m.read !== true);
+}
+// 历史时刻的未读判定：那时已发出，且 readAt 晚于该时刻（无 readAt 的旧数据按当前 read 状态处理）
+function hasMyUnreadAt(c, at) {
+  return (c.messages || []).some(m => {
+    if (m.from !== 'me' || m.type === 'poke' || m.recalled) return false;
+    const sent = Number(m.time) || 0;
+    if (!sent || sent > at) return false;
+    const readAt = Number(m.readAt) || 0;
+    if (m.read === true && !readAt) return false;
+    return !(readAt > 0 && readAt <= at);
+  });
+}
+// 历史时刻的状态：优先查作息表窗口，查不到用当前状态（状态回放后作息表覆盖离线区间）
+function statusAt(c, pool, at) {
+  const win = (c.statusSchedule || []).find(w => at >= w.from && at < w.to);
+  const st = win ? pool.find(s => s.id === win.statusId) : null;
+  return st || pool.find(s => s.id === c.statusId) || pool.find(s => s.name === c.status);
+}
+function isSleepAt(c, pool, at) {
+  const st = statusAt(c, pool, at);
+  return !!(st && st.category === 'sleep');
+}
 // 对方来领我发的红包所需时间（跟随对方当前状态）
 function claimDelay(cat) {
   if (cat === 'sleep') return 0;               // 睡觉不领，醒来再领
@@ -257,56 +282,74 @@ async function tickInner(cid) {
   //    时间戳绝不撞在一起。通知与未读在一次补算里只算一次，避免一连弹出好几条。
   let generated = 0;
   if (cw.rpEnabled && cw.nextAt && t >= cw.nextAt) {
-    let at = cw.nextAt;
-    // 长离线快进：早于 24 小时的旧间隔本来就不补卡片，直接按最小间隔成批跳过，
-    // 否则 guard 会在到达「最近 24 小时」之前耗尽，把这段时间的红包连同游标一起丢掉
-    if (at < t - DAY) {
-      const step = cw.gapMin * 3600000;
-      const skip = Math.floor((t - DAY - at) / step);
-      if (skip > 0) at += skip * step;
-    }
-    let guard = 0;
     // 已占用的分钟（红包/转账），补算时用来避免时间戳挤在同一分钟
     const usedMinutes = new Set();
     for (const m of msgs) {
-      if (m.type === 'redpacket' || m.type === 'transfer') {
-        usedMinutes.add(Math.floor((Number(m.time) || 0) / MIN));
-      }
+      if (m.type === 'redpacket' || m.type === 'transfer') usedMinutes.add(Math.floor((Number(m.time) || 0) / MIN));
     }
-    while (at <= t && guard < 48) {
-      // 超过 24 小时的旧间隔不补卡片，只推进游标
-      if (at > t - DAY) {
-        // 一个间隔只掷一次；命中后只写一个红包
-        if (Math.random() * 100 < cw.prob) {
-          let hitAt = Math.min(at, t);
-          // 同一分钟已经有红包/转账：本次触发顺延到下一个空分钟，不与已有时间戳相撞
-          for (let k = 0; k < 5 && hitAt <= t && usedMinutes.has(Math.floor(hitAt / MIN)); k++) hitAt += MIN;
-          if (hitAt <= t && !usedMinutes.has(Math.floor(hitAt / MIN))) {
-            const amount = randAmount(cw.inMin, cw.inMax);
-            msgs.push({
-              id: uid(), from: 'other', type: 'redpacket', content: '',
-              time: hitAt, replyTo: null, snapshot: null,
-              read: true, readAt: hitAt, replyAt: 0, replied: true,
-              redPacket: { amount, status: 'unopened', direction: 'in', createdAt: hitAt, expiresAt: hitAt + DAY }
-            });
-            usedMinutes.add(Math.floor(hitAt / MIN));
-            generated++;
-            contactChanged = true;
+    const addRp = (hitAt) => {
+      const amount = randAmount(cw.inMin, cw.inMax);
+      msgs.push({
+        id: uid(), from: 'other', type: 'redpacket', content: '',
+        time: hitAt, replyTo: null, snapshot: null,
+        read: true, readAt: hitAt, replyAt: 0, replied: true,
+        redPacket: { amount, status: 'unopened', direction: 'in', createdAt: hitAt, expiresAt: hitAt + DAY }
+      });
+      usedMinutes.add(Math.floor(hitAt / MIN));
+      generated++;
+      contactChanged = true;
+    };
+    const unreadNow = hasMyUnread(c);
+    const sleepNow = currentCategory(c, pool) === 'sleep';
+    if (unreadNow || sleepNow) {
+      // 门禁：我方还有未读 / 联系人正在睡觉 → 本次不生成、也不推进 nextAt，只记下这次机会被暂扣
+      if (!cw.gateHold) { cw.gateHold = true; cwChanged = true; }
+    } else if (cw.gateHold) {
+      // 被暂扣的那次机会恢复：按一次机会判定，落在当下（不把未读/睡觉期间的间隔补出来）
+      cw.gateHold = false;
+      if (Math.random() * 100 < cw.prob) {
+        let hitAt = t;
+        for (let k = 0; k < 5 && usedMinutes.has(Math.floor(hitAt / MIN)); k++) hitAt += MIN;
+        if (hitAt <= t && !usedMinutes.has(Math.floor(hitAt / MIN))) addRp(hitAt);
+      }
+      cw.nextAt = t + randInt(cw.gapMin, cw.gapMax) * 3600000;
+      cwChanged = true;
+    } else {
+      let at = cw.nextAt;
+      // 长离线快进：早于 24 小时的旧间隔本来就不补卡片，直接按最小间隔成批跳过，
+      // 否则 guard 会在到达「最近 24 小时」之前耗尽，把这段时间的红包连同游标一起丢掉
+      if (at < t - DAY) {
+        const step = cw.gapMin * 3600000;
+        const skip = Math.floor((t - DAY - at) / step);
+        if (skip > 0) at += skip * step;
+      }
+      let guard = 0;
+      while (at <= t && guard < 48) {
+        // 超过 24 小时的旧间隔不补卡片，只推进游标
+        if (at > t - DAY) {
+          // 历史门禁：那一刻是睡觉类状态，或当时我发出的消息确实未被读 → 不掷骰、不生成
+          const blocked = isSleepAt(c, pool, at) || hasMyUnreadAt(c, at);
+          // 一个间隔只掷一次；命中后只写一个红包
+          if (!blocked && Math.random() * 100 < cw.prob) {
+            let hitAt = Math.min(at, t);
+            // 同一分钟已经有红包/转账：本次触发顺延到下一个空分钟，不与已有时间戳相撞
+            for (let k = 0; k < 5 && hitAt <= t && usedMinutes.has(Math.floor(hitAt / MIN)); k++) hitAt += MIN;
+            if (hitAt <= t && !usedMinutes.has(Math.floor(hitAt / MIN))) addRp(hitAt);
           }
         }
+        at += randInt(cw.gapMin, cw.gapMax) * 3600000;
+        guard++;
       }
-      at += randInt(cw.gapMin, cw.gapMax) * 3600000;
-      guard++;
+      // 长离线补完之后不继续堆在过期区间：直接从现在重新排期
+      if (at <= t) at = t + randInt(cw.gapMin, cw.gapMax) * 3600000;
+      cw.nextAt = at;
+      cwChanged = true;
     }
     // 命中过：通知与未读在一次补算里只记一次（不随补出条数叠加）
     if (generated) {
       if (state.currentContactId !== cid) c.unread = (c.unread || 0) + 1;
       notifyItems.push({ kind: 'redpacket' });
     }
-    // 长离线补完之后不继续堆在过期区间：直接从现在重新排期
-    if (at <= t) at = t + randInt(cw.gapMin, cw.gapMax) * 3600000;
-    cw.nextAt = at;
-    cwChanged = true;
   }
 
   // 4) 联系人往共用卡转钱：每天 50% 概率，金额走单独的「转入金额区间」，命中时刻落库
