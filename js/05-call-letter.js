@@ -1,7 +1,7 @@
 // 依赖：04-chat.js
 import { CALL_PERSIST_KEY, DEFAULT_AVATAR, state, uid } from './01-state.js';
 import { $, confirmDialog, escapeHtml, formatTime, now, pick, randInt, toast } from './02-core.js';
-import { applyNickname, backFromChat, getAllContacts, getContact, getMe, openPage, renderContacts, saveContact, saveContactAppendOnly } from './03-data.js';
+import { applyNickname, backFromChat, getAllContacts, getContact, getMe, isContactMuted, openPage, renderContacts, saveContact, saveContactAppendOnly } from './03-data.js';
 import { renderChatMessages, toggleChatMenu } from './04-chat.js';
 
 // ============ 电话/视频 ============
@@ -494,7 +494,7 @@ export function pushMissedCall(c, time) {
     time: mt, replyTo: null, snapshot: null, read: true, readAt: mt, replyAt: 0, replied: true,
     sysKey, sysAck: false
   });
-  c.unread = (c.unread||0)+1;
+  if (!isContactMuted(c)) c.unread = (c.unread||0)+1;
   return true;
 }
 

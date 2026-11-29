@@ -2,8 +2,12 @@
 import { DEFAULT_AVATAR, PRESET_BGS, PRESET_COLORS, state, uid } from './01-state.js';
 import { $, closeModal, compressImage, compressSticker, confirmDialog, escapeHtml, formatTime, inputDialog, now, randInt, showModal, toast } from './02-core.js';
 import { applyChatBg, deleteContact, getAllContacts, getContact, getMe, getStatusCategories, getStatusPool, getTheme, normalizeContactStatus, openChat, openPage, proactiveGapRange, rateColor, recordStatusWindow, renderContacts, renderMeBrief, saveContact, saveMe, saveStatusCategories, saveStatusPool, saveTheme, statusGapRange, useBuiltinCardsOf } from './03-data.js';
+const GAP_UNIT_SEC = { s: 1, min: 60, hour: 3600 };
+function gapMul(unit) { return GAP_UNIT_SEC[unit] || 3600; }
+function gapDisplay(sec, unit) { return Math.max(1, Math.round((Number(sec) || 0) / gapMul(unit))); }
+function gapUnitLabel(unit) { return unit === 's' ? '秒' : (unit === 'min' ? '分' : '小时'); }
+import { renderChatMessages, sendStickerMessage, stickerRecycleDelayRange } from './04-chat.js';
 import { BUILTIN_CARD_TOTAL } from './23-builtin-cards.js';
-import { renderChatMessages, sendStickerMessage } from './04-chat.js';
 import { runCatchUp } from './08-main.js';
 import { getMyAvatarFor } from './18-my-avatar.js';
 import { getPokeSectionHtml } from './19-poke.js';
@@ -172,6 +176,7 @@ export async function renderContactSetting(id) {
   const recallHtml = await getRecallSectionHtml(id);
   const pg = proactiveGapRange(c);
   const sg = statusGapRange(c);
+  const stickerDelay = stickerRecycleDelayRange(c);
   const cats = await getStatusCategories();
   // A18/A26：当前生效状态以 statusId 为准（兼容旧 status 名）
   const currentSid = (c.statusId && pool.some(s => s.id === c.statusId))
@@ -272,14 +277,18 @@ export async function renderContactSetting(id) {
             <div class="switch ${autoMode?'on':''}" onclick="csToggleStatusAuto()"></div>
           </span>
         </div>
-        <div class="cs-row">
+        <div class="cs-row cs-gap-row">
           <span class="cs-label">状态切换间隔</span>
           <span class="cs-value">
             <div class="range-row" style="justify-content:flex-end;gap:6px;">
-              <input type="number" min="1" max="168" step="1" value="${sg.min}" id="cs-sgap-min">
+              <input type="number" min="1" step="1" value="${gapDisplay(sg.min, sg.unit)}" id="cs-sgap-min">
               <span class="cs-unit">~</span>
-              <input type="number" min="1" max="168" step="1" value="${sg.max}" id="cs-sgap-max">
-              <span class="cs-unit">小时</span>
+              <input type="number" min="1" step="1" value="${gapDisplay(sg.max, sg.unit)}" id="cs-sgap-max">
+              <select class="cs-unit-sel" id="cs-sgap-unit">
+                <option value="s"${sg.unit === 's' ? ' selected' : ''}>秒</option>
+                <option value="min"${sg.unit === 'min' ? ' selected' : ''}>分</option>
+                <option value="hour"${sg.unit === 'hour' ? ' selected' : ''}>时</option>
+              </select>
             </div>
           </span>
         </div>
@@ -292,7 +301,7 @@ export async function renderContactSetting(id) {
           <div><b>未读</b>：一直没看，留到下次状态切换再判定；连续 3 个窗口未看会收尾为已读不回。睡觉类永远不会出现已读不回。</div>
         </div>
         <button class="status-help-btn status-help-corner" onclick="toggleStatusHelp()" title="状态说明">?</button>
-        <div class="cs-hint status-hint">按设置的间隔（小时，最少 1 小时）随机切换</div>
+        <div class="cs-hint status-hint">按设置的间隔（秒/分/时，最少 1 秒）随机切换</div>
       </div>
     </div>
 
@@ -347,19 +356,23 @@ export async function renderContactSetting(id) {
             </div>
           </span>
         </div>
-        <div class="cs-row">
+        <div class="cs-row cs-gap-row">
           <span class="cs-label">间隔</span>
           <span class="cs-value">
             <div class="range-row" style="justify-content:flex-end;gap:6px;">
-              <input type="number" min="1" max="168" step="1" value="${pg.min}" id="cs-pgap-min">
+              <input type="number" min="1" step="1" value="${gapDisplay(pg.min, pg.unit)}" id="cs-pgap-min">
               <span class="cs-unit">~</span>
-              <input type="number" min="1" max="168" step="1" value="${pg.max}" id="cs-pgap-max">
-              <span class="cs-unit">小时</span>
+              <input type="number" min="1" step="1" value="${gapDisplay(pg.max, pg.unit)}" id="cs-pgap-max">
+              <select class="cs-unit-sel" id="cs-pgap-unit">
+                <option value="s"${pg.unit === 's' ? ' selected' : ''}>秒</option>
+                <option value="min"${pg.unit === 'min' ? ' selected' : ''}>分</option>
+                <option value="hour"${pg.unit === 'hour' ? ' selected' : ''}>时</option>
+              </select>
             </div>
           </span>
         </div>
         <button class="btn" style="width:100%;margin-top:10px;" onclick="csSaveProactive()"><svg class="i i-sm" style="margin-right:4px;stroke:#fff;"><use href="#icon-check"/></svg> 保存主动消息设置</button>
-        <div class="cs-hint">开启后按设置的间隔（小时，最少 1 小时）随机主动发一批；条数 0 表示该批次不发送</div>
+        <div class="cs-hint">开启后按设置的间隔（秒/分/时，最少 1 秒）随机主动发一批；条数 0 表示该批次不发送</div>
       </div>
     </div>
 
@@ -411,8 +424,23 @@ export async function renderContactSetting(id) {
             </div>
           </span>
         </div>
+        <div class="cs-row cs-gap-row">
+          <span class="cs-label">入账延迟</span>
+          <span class="cs-value">
+            <div class="range-row" style="justify-content:flex-end;gap:6px;">
+              <input type="number" min="1" step="1" value="${gapDisplay(stickerDelay.min, stickerDelay.unit)}" id="cs-dmin">
+              <span class="cs-unit">~</span>
+              <input type="number" min="1" step="1" value="${gapDisplay(stickerDelay.max, stickerDelay.unit)}" id="cs-dmax">
+              <select class="cs-unit-sel" id="cs-dunit">
+                <option value="s"${stickerDelay.unit === 's' ? ' selected' : ''}>秒</option>
+                <option value="min"${stickerDelay.unit === 'min' ? ' selected' : ''}>分</option>
+                <option value="hour"${stickerDelay.unit === 'hour' ? ' selected' : ''}>时</option>
+              </select>
+            </div>
+          </span>
+        </div>
         <button class="btn" style="width:100%;margin-top:10px;" onclick="csSaveStickerRecycle()"><svg class="i i-sm" style="margin-right:4px;stroke:#fff;"><use href="#icon-check"/></svg> 保存表情包回收设置</button>
-        <div class="cs-hint">Ta 看到你发的表情包后，按此概率收进自己的表情包库（0–100，默认 30%）</div>
+        <div class="cs-hint">Ta 看到你发的表情包后，按此概率收进自己的表情包库（0–100，默认 30%）；已读后按入账延迟（秒/分/时）随机等待再入库。</div>
       </div>
     </div>
 
@@ -528,7 +556,7 @@ export async function setStatusCurrent(sid) {
   c.statusAuto = false;
   c.statusSince = t;
   const gap = statusGapRange(c);
-  c.nextStatusAt = t + randInt(gap.min, gap.max) * 3600 * 1000;
+  c.nextStatusAt = t + randInt(gap.min, gap.max) * 1000;
   c.nextStatusChangeAt = c.nextStatusAt;
   c.manualSwitchAt = t;
   await saveContact(c);
@@ -653,7 +681,7 @@ export async function csToggleStatusAuto() {
   const t = now();
   c.statusSince = t;
   const gap = statusGapRange(c);
-  c.nextStatusAt = t + randInt(gap.min, gap.max) * 3600 * 1000;
+  c.nextStatusAt = t + randInt(gap.min, gap.max) * 1000;
   c.nextStatusChangeAt = c.nextStatusAt;
   await saveContact(c);
   renderContactSetting(state.currentContactSettingId);
@@ -679,25 +707,30 @@ export async function csSaveReply() {
 }
 export async function csSaveStatusGap() {
   const c = await getContact(state.currentContactSettingId); if (!c) return;
-  // 状态切换间隔（小时）：最少 1 小时，上限 168 小时，空值回落默认 2~8，倒序自动交换
-  let mn = parseInt($('cs-sgap-min') ? $('cs-sgap-min').value : '');
-  let mx = parseInt($('cs-sgap-max') ? $('cs-sgap-max').value : '');
-  if (isNaN(mn) || mn < 1) mn = 2;
-  if (isNaN(mx) || mx < 1) mx = 8;
-  if (mn > mx) { const t = mn; mn = mx; mx = t; }
-  mn = Math.min(168, mn);
-  mx = Math.min(168, Math.max(mn, mx));
-  c.settings.statusGapMin = mn;
-  c.settings.statusGapMax = mx;
-  const gap = statusGapRange(c);
-  // 立即按新区间重排下一次切换，之后补算/实时切换都用该联系人的区间
+  // 状态切换间隔：单位可选秒/分/时，内部统一换算成秒；最少 1 秒，上限 168 小时，空值回落默认 2~8 小时
+  const unit = ($('cs-sgap-unit') && $('cs-sgap-unit').value) || 'hour';
+  const mul = gapMul(unit);
+  let mn = parseFloat($('cs-sgap-min') ? $('cs-sgap-min').value : '');
+  let mx = parseFloat($('cs-sgap-max') ? $('cs-sgap-max').value : '');
+  if (!Number.isFinite(mn) || mn < 1) mn = 7200 / mul;
+  if (!Number.isFinite(mx) || mx < 1) mx = 28800 / mul;
+  let mnSec = Math.max(1, Math.round(mn * mul));
+  let mxSec = Math.max(1, Math.round(mx * mul));
+  if (mnSec > mxSec) { const t0 = mnSec; mnSec = mxSec; mxSec = t0; }
+  mnSec = Math.min(604800, mnSec);
+  mxSec = Math.min(604800, Math.max(mnSec, mxSec));
+  c.settings.statusGapMinSec = mnSec;
+  c.settings.statusGapMaxSec = mxSec;
+  c.settings.statusGapUnit = unit;
+  c.settings.statusGapMin = Math.max(1, Math.round(mnSec / 3600));
+  c.settings.statusGapMax = Math.max(1, Math.round(mxSec / 3600));
   const t = now();
-  c.nextStatusAt = t + randInt(gap.min, gap.max) * 3600 * 1000;
-  if (c.statusSince && c.nextStatusAt <= c.statusSince) c.nextStatusAt = c.statusSince + randInt(gap.min, gap.max) * 3600 * 1000;
+  c.nextStatusAt = t + randInt(mnSec, mxSec) * 1000;
+  if (c.statusSince && c.nextStatusAt <= c.statusSince) c.nextStatusAt = c.statusSince + randInt(mnSec, mxSec) * 1000;
   c.nextStatusChangeAt = c.nextStatusAt;
   await saveContact(c);
   renderContactSetting(state.currentContactSettingId);
-  toast(`状态切换间隔：${mn}~${mx} 小时`);
+  toast(`状态切换间隔：${gapDisplay(mnSec, unit)}~${gapDisplay(mxSec, unit)} ${gapUnitLabel(unit)}`);
 }
 export async function csSaveProactive() {
   const c = await getContact(state.currentContactSettingId); if (!c) return;
@@ -709,20 +742,26 @@ export async function csSaveProactive() {
   if (mx > 50) mx = 50;
   c.settings.proactiveMin = mn;
   c.settings.proactiveMax = mx;
-  // 间隔（小时）：最少 1 小时，上限 168 小时（一周），空值回落默认 2~8
-  let gMin = parseInt($('cs-pgap-min') ? $('cs-pgap-min').value : '');
-  let gMax = parseInt($('cs-pgap-max') ? $('cs-pgap-max').value : '');
-  if (isNaN(gMin) || gMin < 1) gMin = 2;
-  if (isNaN(gMax) || gMax < 1) gMax = 8;
-  if (gMin > gMax) { const t = gMin; gMin = gMax; gMax = t; }
-  gMin = Math.min(168, gMin);
-  gMax = Math.min(168, Math.max(gMin, gMax));
-  c.settings.proactiveGapMin = gMin;
-  c.settings.proactiveGapMax = gMax;
-  const gap = proactiveGapRange(c);
-  if (c.settings.proactiveMsg) c.settings.nextProactiveAt = now() + randInt(gap.min, gap.max) * 3600 * 1000;
+  // 间隔：单位可选秒/分/时，内部统一换算成秒；最少 1 秒，上限 168 小时，空值回落默认 2~8 小时
+  const unit = ($('cs-pgap-unit') && $('cs-pgap-unit').value) || 'hour';
+  const mul = gapMul(unit);
+  let gMin = parseFloat($('cs-pgap-min') ? $('cs-pgap-min').value : '');
+  let gMax = parseFloat($('cs-pgap-max') ? $('cs-pgap-max').value : '');
+  if (!Number.isFinite(gMin) || gMin < 1) gMin = 7200 / mul;
+  if (!Number.isFinite(gMax) || gMax < 1) gMax = 28800 / mul;
+  let gMinSec = Math.max(1, Math.round(gMin * mul));
+  let gMaxSec = Math.max(1, Math.round(gMax * mul));
+  if (gMinSec > gMaxSec) { const t0 = gMinSec; gMinSec = gMaxSec; gMaxSec = t0; }
+  gMinSec = Math.min(604800, gMinSec);
+  gMaxSec = Math.min(604800, Math.max(gMinSec, gMaxSec));
+  c.settings.proactiveGapMinSec = gMinSec;
+  c.settings.proactiveGapMaxSec = gMaxSec;
+  c.settings.proactiveGapUnit = unit;
+  c.settings.proactiveGapMin = Math.max(1, Math.round(gMinSec / 3600));
+  c.settings.proactiveGapMax = Math.max(1, Math.round(gMaxSec / 3600));
+  if (c.settings.proactiveMsg) c.settings.nextProactiveAt = now() + randInt(gMinSec, gMaxSec) * 1000;
   await saveContact(c);
-  toast('主动消息设置已保存');
+  toast(`主动消息间隔：${gapDisplay(gMinSec, unit)}~${gapDisplay(gMaxSec, unit)} ${gapUnitLabel(unit)}`);
 }
 // 使用内置字卡：显式写入布尔值；未设置时按「有无自建字卡」给默认值
 export async function csToggleBuiltinCards() {
@@ -736,7 +775,7 @@ export async function csToggleProactive() {  const c = await getContact(state.cu
   c.settings.proactiveMsg = !c.settings.proactiveMsg;
   if (c.settings.proactiveMsg) {
     const gap = proactiveGapRange(c);
-    c.settings.nextProactiveAt = now() + randInt(gap.min, gap.max) * 3600 * 1000;
+    c.settings.nextProactiveAt = now() + randInt(gap.min, gap.max) * 1000;
   }
   await saveContact(c);
   renderContactSetting(state.currentContactSettingId);
@@ -773,9 +812,24 @@ export async function csSaveStickerRecycle() {
   if (v < 0) v = 0;
   if (v > 100) v = 100;
   c.settings.stickerRecycleRate = v;
+  // 入账延迟：单位可选秒/分/时，内部统一存秒
+  const unit = ($('cs-dunit') && $('cs-dunit').value) || 'min';
+  const mul = gapMul(unit);
+  let dmin = parseFloat($('cs-dmin') ? $('cs-dmin').value : '');
+  let dmax = parseFloat($('cs-dmax') ? $('cs-dmax').value : '');
+  if (!(dmin > 0)) dmin = 120 / mul;
+  if (!(dmax > 0)) dmax = 360 / mul;
+  let dminSec = Math.max(1, Math.round(dmin * mul));
+  let dmaxSec = Math.max(1, Math.round(dmax * mul));
+  if (dminSec > dmaxSec) { const t = dminSec; dminSec = dmaxSec; dmaxSec = t; }
+  dminSec = Math.min(86400, dminSec);
+  dmaxSec = Math.min(86400, Math.max(dminSec, dmaxSec));
+  c.settings.stickerDelayMinSec = dminSec;
+  c.settings.stickerDelayMaxSec = dmaxSec;
+  c.settings.stickerDelayUnit = unit;
   await saveContact(c);
   if (el) el.value = String(v); // 回填夹取后的值，避免输入框里留着非法值
-  toast(`表情包回收概率已保存：${v}%`);
+  toast(`表情包回收设置已保存：${v}% · ${gapDisplay(dminSec, unit)}~${gapDisplay(dmaxSec, unit)} ${gapUnitLabel(unit)}`);
 }
 // 对我的专属称呼
 export async function csEditMyNickname() {

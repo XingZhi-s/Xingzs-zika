@@ -1,7 +1,7 @@
 // 依赖：01-state.js / 02-core.js / 03-data.js / 04-chat.js / 05-call-letter.js / 06-ui.js
 import { state, uid } from './01-state.js';
 import { $, closeModal, confirmDialog, dbGet, dbPut, escapeHtml, formatTime, now, showModal, toast } from './02-core.js';
-import { getContact, renderContacts, saveContact } from './03-data.js';
+import { getContact, isContactMuted, renderContacts, saveContact } from './03-data.js';
 import { openAnniversary, openChoice, renderChatMessages } from './04-chat.js';
 import { composeLetterToCurrent, makeCall } from './05-call-letter.js';
 
@@ -293,7 +293,7 @@ export async function checkReminders(missed = false) {
       c.messages = c.messages || [];
       c.messages.push(msg);
       // 提醒卡片始终带未读标记（打开该会话后按既有逻辑清零）
-      c.unread = (c.unread || 0) + 1;
+      if (!isContactMuted(c)) c.unread = (c.unread || 0) + 1;
       await saveContact(c);
       items.forEach(r => advanceReminder(r, t));
       fired = true;

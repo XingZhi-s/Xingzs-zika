@@ -1,7 +1,7 @@
 // 依赖：全部前置文件，必须最后加载
 import { _taskQueue, DEFAULT_AVATAR, state, uid } from './01-state.js';
 import { $, closeModal, dbAll, dbDel, dbGet, dbPut, defaultAnniMode, escapeHtml, now, openDB, pick, randInt, showModal, toast } from './02-core.js';
-import { applyNickname, applyTheme, backFromApp, backFromChat, createNewContact, exitChatMode, getAllContacts, getContactCardPool, getCurrentReplyRate, getStatusCategories, getStatusPool, getTheme, normalizeContactStatus, openChat, openContactSettingsFromChatDirect, openPage, proactiveGapRange, recordStatusWindow, renderContacts, renderMeBrief, saveContact, saveContactMerged, statusGapRange } from './03-data.js';
+import { applyNickname, applyTheme, backFromApp, backFromChat, createNewContact, exitChatMode, getAllContacts, getContactCardPool, getCurrentReplyRate, getStatusCategories, getStatusPool, getTheme, isContactMuted, normalizeContactStatus, openChat, openContactSettingsFromChatDirect, openPage, proactiveGapRange, recordStatusWindow, renderContacts, renderMeBrief, saveContact, saveContactMerged, statusGapRange } from './03-data.js';
 import { addAnni, addChoiceOpt, appendReplyMessages, autoResize, cascadeReadFromMe, clearQuoteReply, closeImgPreview, delAnni, deleteMsg, editAnni, jumpToMsg, onChatKeydown, openAnniversary, openChoice, pickQuoteId, pickReplyCount, previewImg, processChoiceQuestions, processStickerRecycle, quoteReply, renderChatIncremental, renderChatMessages, replyCountRange, sendImageMessage, sendTextMessage, setContactAnni, toggleChatMenu, toggleAnniPin, triggerReply } from './04-chat.js';
 import { answerIncoming, backLetterDetail, backLetterList, composeLetterToCurrent, deleteCurrentLetter, ensureLetterDay, genLetterContent, makeCall, openLetterCompose, openLetterDetail, openLetterInbox, persistCallState, pushMissedCall, rejectIncoming, renderLetterList, restoreCallState, sendLetter, showIncomingCall, toggleCallMic, toggleCallMinimize } from './05-call-letter.js';
 import { addCard, addLibStickers, addMyStickers, applyCustomColor, applyPresetBg, applyPresetColor, backFromCardLib, backFromChatSearch, backFromContactSetting, backFromStickerLib, createCardGroup, csAddStatus, csDeleteContact, csEditMyNickname, csEditName, csResetBg, csSaveCallRate, csSaveProactive, csSaveReply, csSaveStatusGap, csSaveStickerRecycle, csSearchChat, csSearchChatRender, csSearchJump, csSetBgPos, csSetSplit, csToggleIncomingCall, csToggleLetter, csToggleBuiltinCards, csToggleProactive, csToggleStatusAuto, csUpdateAvatar, csUploadBg, deleteCard, deleteCardGroup, deleteLibSticker, deleteMySticker, deleteStatus, editCard, editCardGroup, editMyName, editStatus, filterCardLib, openBatchImport, openCardLib, openContactSetting, openContactSettingsList, openMyStickers, openStickerLib, quickAddMyStickers, renderStkLibGrid, renderThemeUI, resetBg, saveCustomCSS, sendStickerAndClose, setBgPos, setStatusCurrent, toggleCardGroup, toggleStatusHelp, toggleStickerPanel, updateMyAvatar, uploadBg, closeStickerPanel } from './06-ui.js';
@@ -16,8 +16,8 @@ import { initWalletModule, walletResume, walletTick } from './15-wallet.js';
 import { initBackgroundModule } from './16-background.js';
 import { backFromCardUsage, openCardUsage } from './17-card-usage.js';
 import { csResetMyAvatar, csUpdateMyAvatar } from './18-my-avatar.js';
-import { backFromMyPoke, backFromPokeTheirs, closePokePanel, doPokeFromPanel, initPokeModule, openMyPoke, openPokeImport, openPokePanel, openPokeTheirs, pokeAddGroup, pokeAddLine, pokeDeleteGroup, pokeDeleteLine, pokeEditLine, pokeRenameGroup, pokeSaveChance, pokeSaveChanceFromPage, pokeToggleGroup, renderMyPokePage, renderPokePage } from './19-poke.js';
-import { initRecallModule, recallMine, recallSaveChance, toggleRecallEnabled } from './20-recall.js';
+import { backFromMyPoke, backFromPokeTheirs, closePokePanel, doPokeFromPanel, initPokeModule, openMyPoke, openPokeImport, openPokePanel, openPokeTheirs, pokeAddGroup, pokeAddLine, pokeDeleteGroup, pokeDeleteLine, pokeEditLine, pokeRenameGroup, pokeSaveChance, pokeSaveChanceFromPage, pokeSaveSettingsFromPage, pokeToggleGroup, renderMyPokePage, renderPokePage } from './19-poke.js';
+import { initRecallModule, recallMine, recallSaveChance, recallSaveSettings, toggleRecallEnabled } from './20-recall.js';
 import { backFromQaDetail, backFromQaList, closeQaPanel, initQaModule, openQaDetail, openQaList, openQaPanel, qaAddOption, qaOptionInput, qaPickMine, qaRemoveOption, submitQa } from './21-qa.js';
 import { backFromBackupPage, backupDoExport, backupDoImport, backupToggleCat, openBackupPage } from './22-backup.js';
 
@@ -71,7 +71,7 @@ function replayStatus(c, pool, t) {
   }
   if (c.statusAuto === false) return windows;
   const gap = statusGapRange(c);
-  const step = () => randInt(gap.min, gap.max) * 60 * 60 * 1000;
+  const step = () => randInt(gap.min, gap.max) * 1000;
   if (!c.statusSince) c.statusSince = Math.min(t, (c.nextStatusAt || t) - 1000);
   let next = c.nextStatusAt;
   if (!next || next <= c.statusSince) next = c.statusSince + step();
@@ -128,7 +128,7 @@ async function processPending(c, windows, pool, cats) {
         const anchor = c.messages.find(x => x.id === anchorId) || c.messages[c.messages.length - 1];
         const sent = await appendReplyMessages(c, anchor, cnt, w.at);
         for (const id of (p.msgIds || [])) { const m = c.messages.find(x => x.id === id); if (m) { m.replied = true; m.replyDone = true; } }
-        if (sent && state.currentContactId !== c.id) c.unread = (c.unread || 0) + sent;
+        if (sent && state.currentContactId !== c.id && !isContactMuted(c)) c.unread = (c.unread || 0) + sent;
       }
       resolved = true; changed = true; break;
     }
@@ -181,7 +181,7 @@ async function processJudgedMessages(c, t) {
       const anchor = c.messages.find(x => x.id === anchorId) || c.messages[c.messages.length - 1];
       const sent = await appendReplyMessages(c, anchor, pickReplyCount(c), g.replyAt);
       for (const m of g.msgs) { m.replied = true; m.replyDone = true; }
-      if (sent && state.currentContactId !== c.id) c.unread = (c.unread || 0) + sent;
+      if (sent && state.currentContactId !== c.id && !isContactMuted(c)) c.unread = (c.unread || 0) + sent;
       changed = true;
     }
   }
@@ -247,7 +247,7 @@ export async function runCatchUp(onlyCid) {
           const range = replyCountRange(c);
           const repCnt = range.min === range.max ? range.min : randInt(range.min, range.max);
           const sent = await appendReplyMessages(c, replyableAnchor, repCnt, replyableAnchor.replyAt);
-          c.unread = (c.unread || 0) + sent;
+          if (!isContactMuted(c)) c.unread = (c.unread || 0) + sent;
         }
         msgsChanged = true; changed = true;
       }
@@ -275,7 +275,7 @@ export async function runCatchUp(onlyCid) {
             // 本轮不排，保持 nextProactiveAt 原值，等回复到点后的下一次检查再发
           } else if (curRate <= 20) {
             // 低概率状态（睡觉 / 不理人等极不活跃）：跳过本次主动消息，仍推进下次时间防止死循环
-            c.settings.nextProactiveAt = t + randInt(pgap.min, pgap.max) * 3600 * 1000;
+            c.settings.nextProactiveAt = t + randInt(pgap.min, pgap.max) * 1000;
             changed = true;
           } else {
             const cards = getContactCardPool(c);
@@ -303,10 +303,10 @@ export async function runCatchUp(onlyCid) {
                 time: atT, replyTo, snapshot: null,
                 read: true, readAt: atT, replyAt: 0, replied: true
               });
-              notifyItems.push({ kind: type === 'sticker' ? 'sticker' : 'text', text: type === 'text' ? content : '' });
+              if (!isContactMuted(c)) notifyItems.push({ kind: type === 'sticker' ? 'sticker' : 'text', text: type === 'text' ? content : '' });
             }
-            c.settings.nextProactiveAt = t + randInt(pgap.min, pgap.max) * 3600 * 1000;
-            if (cnt > 0) { c.unread = (c.unread||0) + cnt; changed = true; }
+            c.settings.nextProactiveAt = t + randInt(pgap.min, pgap.max) * 1000;
+            if (cnt > 0 && !isContactMuted(c)) { c.unread = (c.unread||0) + cnt; changed = true; }
           }
         }
       }
@@ -379,8 +379,7 @@ export async function runCatchUp(onlyCid) {
               time: t, replyTo: null, snapshot: null, read: true, readAt: t, replyAt: 0, replied: true,
               sysKey: letterSysKey
             });
-            c.unread = (c.unread || 0) + 1;
-            notifyItems.push({ kind: 'letter' });
+            if (!isContactMuted(c)) { c.unread = (c.unread || 0) + 1; notifyItems.push({ kind: 'letter' }); }
           }
           changed = true;
         }
@@ -395,7 +394,7 @@ export async function runCatchUp(onlyCid) {
 
       // 落库：在单事务内与库内最新快照合并，保留补算期间并发写入的消息/回复（不覆盖、不丢失）
       await saveContactMerged(c, saveBase);
-      if (notifyItems.length && typeof window.__notifyIncoming === 'function') {
+      if (notifyItems.length && !isContactMuted(c) && typeof window.__notifyIncoming === 'function') {
         try { window.__notifyIncoming(c.id, c.name, notifyItems); } catch (e) {}
       }
     } // end contacts loop
@@ -807,6 +806,7 @@ window.pokeEditLine = pokeEditLine;
 window.pokeDeleteLine = pokeDeleteLine;
 window.pokeSaveChance = pokeSaveChance;
 window.pokeSaveChanceFromPage = pokeSaveChanceFromPage;
+window.pokeSaveSettingsFromPage = pokeSaveSettingsFromPage;
 window.pokeAddGroup = pokeAddGroup;
 window.pokeRenameGroup = pokeRenameGroup;
 window.pokeDeleteGroup = pokeDeleteGroup;
@@ -821,6 +821,7 @@ window.renderPokePage = renderPokePage;
 window.recallMsg = recallMine;
 window.toggleRecallEnabled = toggleRecallEnabled;
 window.recallSaveChance = recallSaveChance;
+window.recallSaveSettings = recallSaveSettings;
 window.openQaPanel = openQaPanel;
 window.closeQaPanel = closeQaPanel;
 window.qaAddOption = qaAddOption;

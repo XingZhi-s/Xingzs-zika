@@ -1688,6 +1688,19 @@ a { text-decoration:none; color:inherit; }
 }
 .range-row input::-webkit-outer-spin-button,
 .range-row input::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
+.cs-unit-sel {
+  width:56px; height:36px; min-height:36px; padding:0 2px; flex-shrink:0;
+  border:1px solid var(--border-color); border-radius:10px; background:#f9fafb;
+  color:var(--text-primary); font-size:12px; text-align:center;
+}
+/* 带时间单位选择的行：输入框与单位同一行且对齐，窄屏时整行换到标签下方，避免横向溢出 */
+.cs-gap-row .range-row { flex-wrap:nowrap; gap:4px; }
+.cs-gap-row .range-row input { width:64px; flex:1 1 64px; min-width:0; }
+.cs-gap-row .range-row .cs-unit-sel { width:52px; }
+@media (max-width:360px) {
+  .cs-gap-row { flex-wrap:wrap; }
+  .cs-gap-row .cs-value { flex:1 0 100%; justify-content:flex-start; }
+}
 
 /* ========== 分组折叠 ========== */
 .collapsed .group-content { display:none; }

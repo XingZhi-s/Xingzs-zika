@@ -1,7 +1,7 @@
 // 依赖：03-data.js
 import { DEFAULT_AVATAR, state, uid } from './01-state.js';
 import { $, anniversaryView, closeModal, compressImage, confirmDialog, defaultAnniMode, escapeHtml, formatTime, inputDialog, now, pick, randInt, showModal, toast } from './02-core.js';
-import { applyNickname, clearContactUnread, getContact, getContactCardPool, getCurrentReplyRate, getMe, getReplyRateOf, getStatusCategories, getStatusPool, renderContacts, saveContact } from './03-data.js';
+import { applyNickname, clearContactUnread, getContact, getContactCardPool, getCurrentReplyRate, getMe, getReplyRateOf, getStatusCategories, getStatusPool, isContactMuted, renderContacts, saveContact } from './03-data.js';
 import { recordCardUsage } from './17-card-usage.js';
 import { getMyAvatarFor } from './18-my-avatar.js';
 import { openPokePanel } from './19-poke.js';
@@ -658,8 +658,21 @@ export async function sendStickerMessage(data) {
    - 全程不写任何聊天消息，只改联系人自己的 stickers
    判定结果写在消息上（recycleRolled/recycleHit/recycleDueAt/recycleDone），刷新后可续。 */
 const STICKER_RECYCLE_DEFAULT = 30;
-const STICKER_RECYCLE_DELAY_MIN = 2; // 分钟
-const STICKER_RECYCLE_DELAY_MAX = 6;
+const STICKER_RECYCLE_DELAY_MIN = 120; // 秒
+const STICKER_RECYCLE_DELAY_MAX = 360;
+
+// 回收入账延迟：内部按秒存，单位可显示为秒/分/时；默认 2~6 分钟
+export function stickerRecycleDelayRange(c) {
+  const s = (c && c.settings) ? c.settings : {};
+  const unit = (s.stickerDelayUnit === 's' || s.stickerDelayUnit === 'min') ? s.stickerDelayUnit : 'min';
+  let min = Number(s.stickerDelayMinSec);
+  let max = Number(s.stickerDelayMaxSec);
+  if (!Number.isFinite(min)) min = STICKER_RECYCLE_DELAY_MIN;
+  if (!Number.isFinite(max)) max = STICKER_RECYCLE_DELAY_MAX;
+  min = Math.max(1, Math.round(min));
+  max = Math.max(min, Math.round(max));
+  return { min: Math.min(86400, min), max: Math.min(86400, max), unit };
+}
 
 export function stickerRecycleRate(c) {
   const raw = c && c.settings ? c.settings.stickerRecycleRate : undefined;
@@ -675,6 +688,7 @@ export function stickerRecycleRate(c) {
 export function processStickerRecycle(c, t) {
   if (!c) return false;
   const at = Number.isFinite(Number(t)) ? Number(t) : now();
+  const dg = stickerRecycleDelayRange(c);
   let changed = false;
   for (const m of (c.messages || [])) {
     if (m.from !== 'me' || m.type !== 'sticker' || !m.content || m.recalled || m.recycleDone) continue;
@@ -685,7 +699,7 @@ export function processStickerRecycle(c, t) {
       changed = true;
       if (!m.recycleHit) { m.recycleDone = true; continue; }
       const base = Number(m.readAt) || at;
-      m.recycleDueAt = base + randInt(STICKER_RECYCLE_DELAY_MIN, STICKER_RECYCLE_DELAY_MAX) * 60000;
+      m.recycleDueAt = base + randInt(dg.min, dg.max) * 1000;
     }
     if (m.recycleHit && m.recycleDueAt && at >= m.recycleDueAt) {
       const lib = c.stickers || (c.stickers = []);
@@ -794,10 +808,10 @@ export async function appendReplyMessages(c, anchor, count, atTime) {
       time, replyTo, snapshot: null,
       read: true, readAt: time, replyAt: 0, replied: true, replyDone: true
     });
-    notifyItems.push({ kind: type === 'sticker' ? 'sticker' : 'text', text: type === 'text' ? content : '' });
+    if (!isContactMuted(c)) notifyItems.push({ kind: type === 'sticker' ? 'sticker' : 'text', text: type === 'text' ? content : '' });
     sent++;
   }
-  if (sent && typeof window.__notifyIncoming === 'function') {
+  if (sent && notifyItems.length && !isContactMuted(c) && typeof window.__notifyIncoming === 'function') {
     try { window.__notifyIncoming(c.id, c.name, notifyItems); } catch (e) {}
   }
   return sent;
@@ -809,7 +823,7 @@ export async function emitRoundReplies(cid, baseMsg, count) {
     const sent = await appendReplyMessages(cc, baseMsg, count, now());
     await saveContact(cc);
     if (state.currentContactId === cid) renderChatIncremental(cid);
-    else if (sent) { cc.unread = (cc.unread || 0) + sent; await saveContact(cc); }
+    else if (sent && !isContactMuted(cc)) { cc.unread = (cc.unread || 0) + sent; await saveContact(cc); }
     renderContacts();
     return sent;
   };
@@ -863,7 +877,7 @@ function scheduleJudgement(cid, key, msgIds, judgement, readAt, replyAt, replyCo
       for (const m of grp) { m.replied = true; m.replyDone = true; }
       state.chatTypingState[cid] = false;
       if (state.currentContactId === cid) { await saveContact(cc); renderChatIncremental(cid); }
-      else { cc.unread = (cc.unread || 0) + sent; await saveContact(cc); }
+      else { if (sent && !isContactMuted(cc)) cc.unread = (cc.unread || 0) + sent; await saveContact(cc); }
       renderContacts();
     };
     if (typeof window.__enqueueTask === 'function') window.__enqueueTask(task); else task();
@@ -1017,7 +1031,7 @@ export function resolveChoiceQuestion(c, qMsg, atTime) {
   });
   qMsg.replied = true;
   qMsg.choiceResolved = true;
-  if (typeof window.__notifyIncoming === 'function') {
+  if (!isContactMuted(c) && typeof window.__notifyIncoming === 'function') {
     try { window.__notifyIncoming(c.id, c.name, [{ kind: 'choice', text: '选择了 ' + letters }]); } catch (e) {}
   }
   return 1;
@@ -1042,7 +1056,7 @@ export function armChoiceResultTimer(c, qMsg, replyAt) {
       if (!q) return;
       const sent = resolveChoiceQuestion(cc, q, q.choiceReplyAt || at);
       if (!sent) return;
-      if (state.currentContactId !== cid) cc.unread = (cc.unread || 0) + sent;
+      if (state.currentContactId !== cid && !isContactMuted(cc)) cc.unread = (cc.unread || 0) + sent;
       await saveContact(cc);
       if (state.currentContactId === cid) renderChatIncremental(cid);
       renderContacts();

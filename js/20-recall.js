@@ -1,6 +1,6 @@
 // 撤回：我撤回最近 5 条 + 联系人按状态随机撤回（1~2 条）
 // 依赖：01-state.js / 02-core.js；联系人数据按需动态引入
-import { state } from './01-state.js';
+import { state, uid } from './01-state.js';
 import { $, dbGet, dbPut, now, toast } from './02-core.js';
 
 const CFG_PREFIX = 'recall_cfg_';
@@ -81,7 +81,8 @@ export async function getRecallSectionHtml(cid) {
             </div>
           </span>
         </div>
-        <div class="cs-hint">每累计 3~5 条对方发出的消息判定一次（每批条数随机，消耗一批后重新随机；只算 Ta 自己发的，不算我发的）：命中后，对方会从自己最近 5 条消息里随机撤回 1~2 条。睡觉类状态不会撤回。</div>
+        <div class="cs-hint">每累计 3~5 条对方发出的消息判定一次（每批条数随机，消耗一批后重新随机；只算 Ta 自己发的，不算我发的）：命中后，对方会从自己最近 5 条消息里随机撤回 1~2 条，50% 概率再补发一条新消息（从字卡池抽取，不是恢复原文）。睡觉类状态不会撤回。</div>
+        <button class="btn" style="width:100%;margin-top:10px;" onclick="recallSaveSettings()"><svg class="i i-sm" style="margin-right:4px;stroke:#fff;"><use href="#icon-check"/></svg> 保存撤回设置</button>
       </div>
     </div>`;
 }
@@ -110,6 +111,32 @@ export async function recallSaveChance(value) {
   const el = $('recall-chance');
   if (el) el.value = String(n);
   toast(`对方撤回概率：${n}%`);
+}
+
+// 保存撤回设置：读取开关与概率输入 → 持久化 → 重排下一批（重新随机 3~5 条）
+export async function recallSaveSettings() {
+  const cid = state.currentContactSettingId;
+  if (!cid) return;
+  const { getContact } = await import('./03-data.js');
+  const before = await getRecallConfig(cid);
+  const inp = $('recall-chance');
+  const chance = clampChance(inp ? inp.value : before.chance);
+  const sw = $('recall-switch');
+  const enabled = sw ? sw.classList.contains('on') : before.enabled;
+  const c = await getContact(cid);
+  const counted = typeof before.counted === 'number'
+    ? before.counted
+    : (c ? countContactAuthored(c) : 0);
+  await updateCfg(cid, { enabled, chance, counted, batch: randBatch(), lastAt: 0 });
+  if (inp) {
+    inp.value = String(chance);
+    inp.disabled = !enabled;
+    inp.style.opacity = enabled ? '' : '.45';
+  }
+  if (sw) sw.setAttribute('aria-checked', enabled ? 'true' : 'false');
+  const after = await getRecallConfig(cid);
+  toast(`撤回设置已保存：${enabled ? '开启' : '关闭'} · ${chance}%`);
+  return { before, after };
 }
 
 async function enqueue(fn) {
@@ -170,7 +197,7 @@ export async function recallFromContact(cid, opts) {
   const apply = async () => {
     return enqueue(async () => {
       const cc = await getContact(cid);
-      if (!cc) return 0;
+      if (!cc) return { n: 0, resent: false };
       const t = now();
       let n = 0;
       for (const m of cc.messages || []) {
@@ -181,12 +208,29 @@ export async function recallFromContact(cid, opts) {
         m.recalledBy = 'other';
         n++;
       }
-      if (n) await saveContact(cc);
-      return n;
+      // 撤回后 50% 补发一条全新的消息：从该联系人的字卡池随机抽，时间戳取当下、追加在末尾；
+      // 另 50% 只撤回不发。新消息不是把撤回的原文恢复。
+      let resent = false;
+      if (n && Math.random() < 0.5) {
+        const { getContactCardPool } = await import('./03-data.js');
+        const pool = getContactCardPool(cc);
+        if (pool.length) {
+          const card = pool[Math.floor(Math.random() * pool.length)];
+          cc.messages.push({
+            id: uid(), from: 'other', type: 'text', content: card.content,
+            time: now(), replyTo: null, snapshot: null,
+            read: false, readAt: 0, replyAt: 0, replied: false
+          });
+          resent = true;
+        }
+      }
+      if (n || resent) await saveContact(cc);
+      return { n, resent };
     });
   };
   const finish = async () => {
-    const n = await apply();
+    const r = await apply();
+    const n = r.n;
     if (n) {
       if (state.currentContactId === cid && $('page-chat') && $('page-chat').classList.contains('active')) {
         if (typeof window.renderChatIncremental === 'function') window.renderChatIncremental(cid, { animate: false });
@@ -194,14 +238,14 @@ export async function recallFromContact(cid, opts) {
         renderContacts();
       }
     }
-    return n;
+    return { n, resent: r.resent };
   };
   if (delay > 0) {
     setTimeout(() => { finish().catch(() => {}); }, delay);
     return { ok: true, ids, count: ids.length, delay, chance, roll };
   }
-  const count = await finish();
-  return { ok: true, ids, count, delay: 0, chance, roll };
+  const r = await finish();
+  return { ok: true, ids, count: r.n, resent: r.resent, delay: 0, chance, roll };
 }
 
 /* ============ 巡检：每消耗 3~5 条联系人消息给一次机会（每批条数随机，首次只记基线） ============ */

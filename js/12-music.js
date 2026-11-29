@@ -1,7 +1,7 @@
 // 依赖：01-state.js / 02-core.js / 03-data.js / 04-chat.js
 import { DEFAULT_AVATAR, state, uid } from './01-state.js';
 import { $, closeModal, confirmDialog, dbDel, dbGet, dbPut, escapeHtml, now, pick, randInt, showModal, toast } from './02-core.js';
-import { backFromApp, getAllContacts, getContact, getStatusCategories, getStatusPool, openPage, saveContact } from './03-data.js';
+import { backFromApp, getAllContacts, getContact, getStatusCategories, getStatusPool, isContactMuted, openPage, saveContact } from './03-data.js';
 import { cascadeReadFromMe, computeReadPlan, renderChatIncremental, renderChatMessages } from './04-chat.js';
 
 /* ============ 本地音乐（纯本地文件，空盒子形态） ============
@@ -484,10 +484,14 @@ export async function checkTogetherInvites() {
     replyTo: null, snapshot: null, read: false, readAt: 0, replyAt: 0, replied: true,
     musicInvite: { status: 'pending', trackId: track.id, trackName: track.name }
   });
-  c.unread = (c.unread || 0) + 1;
-  await saveContact(c);
-  if (state.currentContactId === c.id) renderChatMessages(c.id, true);
-  toast(`${c.name}想和你一起听《${track.name}》`);
+  if (!isContactMuted(c)) {
+    c.unread = (c.unread || 0) + 1;
+    await saveContact(c);
+    if (state.currentContactId === c.id) renderChatMessages(c.id, true);
+    toast(`${c.name}想和你一起听《${track.name}》`);
+  } else {
+    await saveContact(c);
+  }
   return true;
 }
 

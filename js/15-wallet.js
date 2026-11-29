@@ -2,7 +2,7 @@
 // 钱包 + 红包：纯本地记账模拟，不联网、不接任何支付
 import { DEFAULT_AVATAR, state, uid } from './01-state.js';
 import { $, closeModal, dbGet, dbPut, escapeHtml, formatTime, now, randInt, showModal, toast } from './02-core.js';
-import { getAllContacts, getContact, getStatusPool, openPage, saveContact } from './03-data.js';
+import { getAllContacts, getContact, getStatusPool, isContactMuted, openPage, saveContact } from './03-data.js';
 import { renderChatIncremental } from './04-chat.js';
 
 const DAY = 86400000;
@@ -30,6 +30,9 @@ function fmtMoney(n) {
   return s.replace(/\.00$/, '').replace(/(\.\d)0$/, '$1');
 }
 function clamp(n, a, b) { n = Number(n); if (!Number.isFinite(n)) n = a; return Math.max(a, Math.min(b, n)); }
+const GAP_UNIT_SEC = { s: 1, min: 60, hour: 3600 };
+function gapMul(unit) { return GAP_UNIT_SEC[unit] || 3600; }
+function gapDisplay(sec, unit) { return Math.max(1, Math.round((Number(sec) || 0) / gapMul(unit))); }
 function monthKey(t) { const d = new Date(t); return `${d.getFullYear()}-${d.getMonth() + 1}`; }
 function dayKey(t) { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
 function parseDayKey(s) {
@@ -80,6 +83,9 @@ function normalizeCW(rec, cid) {
     prob: 60,
     gapMin: 1,
     gapMax: 4,
+    gapMinSec: 3600,
+    gapMaxSec: 14400,
+    gapUnit: 'hour',
     inMin: 50,
     inMax: 500,
     outMin: 50,
@@ -93,6 +99,14 @@ function normalizeCW(rec, cid) {
   w.prob = Math.round(clamp(w.prob, 0, 100));
   w.gapMin = Math.max(1, Math.round(clamp(w.gapMin, 1, 720)));
   w.gapMax = Math.max(w.gapMin, Math.round(clamp(w.gapMax, 1, 720)));
+  // 旧数据只有小时字段：迁移成秒；之后以秒为内部唯一单位
+  if (!(rec && Number.isFinite(Number(rec.gapMinSec)))) w.gapMinSec = w.gapMin * 3600;
+  if (!(rec && Number.isFinite(Number(rec.gapMaxSec)))) w.gapMaxSec = w.gapMax * 3600;
+  w.gapMinSec = Math.max(1, Math.round(clamp(w.gapMinSec, 1, 2592000)));
+  w.gapMaxSec = Math.max(w.gapMinSec, Math.round(clamp(w.gapMaxSec, 1, 2592000)));
+  w.gapUnit = (rec && (rec.gapUnit === 's' || rec.gapUnit === 'min')) ? rec.gapUnit : 'hour';
+  w.gapMin = Math.max(1, Math.round(w.gapMinSec / 3600));
+  w.gapMax = Math.max(1, Math.round(w.gapMaxSec / 3600));
   // 旧默认区间（1–50 / 1–20）只在首次升级时迁移到 50–500，之后尊重用户自定义
   if (rec && !rec.defaultsV2) {
     if (w.inMin === 1 && w.inMax === 50) { w.inMin = 50; w.inMax = 500; }
@@ -312,14 +326,14 @@ async function tickInner(cid) {
         for (let k = 0; k < 5 && usedMinutes.has(Math.floor(hitAt / MIN)); k++) hitAt += MIN;
         if (hitAt <= t && !usedMinutes.has(Math.floor(hitAt / MIN))) addRp(hitAt);
       }
-      cw.nextAt = t + randInt(cw.gapMin, cw.gapMax) * 3600000;
+      cw.nextAt = t + randInt(cw.gapMinSec, cw.gapMaxSec) * 1000;
       cwChanged = true;
     } else {
       let at = cw.nextAt;
       // 长离线快进：早于 24 小时的旧间隔本来就不补卡片，直接按最小间隔成批跳过，
       // 否则 guard 会在到达「最近 24 小时」之前耗尽，把这段时间的红包连同游标一起丢掉
       if (at < t - DAY) {
-        const step = cw.gapMin * 3600000;
+        const step = cw.gapMinSec * 1000;
         const skip = Math.floor((t - DAY - at) / step);
         if (skip > 0) at += skip * step;
       }
@@ -337,18 +351,18 @@ async function tickInner(cid) {
             if (hitAt <= t && !usedMinutes.has(Math.floor(hitAt / MIN))) addRp(hitAt);
           }
         }
-        at += randInt(cw.gapMin, cw.gapMax) * 3600000;
+        at += randInt(cw.gapMinSec, cw.gapMaxSec) * 1000;
         guard++;
       }
       // 长离线补完之后不继续堆在过期区间：直接从现在重新排期
-      if (at <= t) at = t + randInt(cw.gapMin, cw.gapMax) * 3600000;
+      if (at <= t) at = t + randInt(cw.gapMinSec, cw.gapMaxSec) * 1000;
       cw.nextAt = at;
       cwChanged = true;
     }
     // 命中过：通知与未读在一次补算里只记一次（不随补出条数叠加）
     if (generated) {
-      if (state.currentContactId !== cid) c.unread = (c.unread || 0) + 1;
-      notifyItems.push({ kind: 'redpacket' });
+      if (state.currentContactId !== cid && !isContactMuted(c)) c.unread = (c.unread || 0) + 1;
+      if (!isContactMuted(c)) notifyItems.push({ kind: 'redpacket' });
     }
   }
 
@@ -378,10 +392,10 @@ async function tickInner(cid) {
         });
         cw.shared = round2(cw.shared + amount);
         await addLedger({ time: hitAt, peer: c.name, amount, dir: 'in' });
-        if (state.currentContactId !== cid) c.unread = (c.unread || 0) + 1;
+        if (state.currentContactId !== cid && !isContactMuted(c)) c.unread = (c.unread || 0) + 1;
         cwChanged = true;
         contactChanged = true;
-        notifyItems.push({ kind: 'transfer' });
+        if (!isContactMuted(c)) notifyItems.push({ kind: 'transfer' });
         transferred++;
       }
       cw.transferDay = dayKey(dayTs);
@@ -397,7 +411,7 @@ async function tickInner(cid) {
   if (contactChanged) await saveContact(c);
   if (myChanged) await dbPut('wallet', w);
   if (cwChanged) await dbPut('wallet', cw);
-  if (notifyItems.length && typeof window.__notifyIncoming === 'function') {
+  if (notifyItems.length && !isContactMuted(c) && typeof window.__notifyIncoming === 'function') {
     try { window.__notifyIncoming(c.id, c.name, notifyItems); } catch (e) {}
   }
   if (contactChanged && state.currentContactId === cid) {
@@ -565,12 +579,17 @@ export async function walletSettingsHtml(cid) {
           <span class="cs-label">发红包概率</span>
           <span class="cs-value"><div class="range-row" style="justify-content:flex-end;"><input type="number" min="0" max="100" step="1" value="${cw.prob}" id="wc-prob"><span class="cs-unit">%</span></div></span>
         </div>
-        <div class="cs-row">
+        <div class="cs-row cs-gap-row">
           <span class="cs-label">间隔</span>
           <span class="cs-value">
-            <div class="range-row" style="justify-content:flex-end;">
-              <input type="number" min="1" step="1" value="${cw.gapMin}" id="wc-gap-min"><span class="cs-unit">~</span>
-              <input type="number" min="1" step="1" value="${cw.gapMax}" id="wc-gap-max"><span class="cs-unit">小时</span>
+            <div class="range-row" style="justify-content:flex-end;gap:6px;">
+              <input type="number" min="1" step="1" value="${gapDisplay(cw.gapMinSec, cw.gapUnit)}" id="wc-gap-min"><span class="cs-unit">~</span>
+              <input type="number" min="1" step="1" value="${gapDisplay(cw.gapMaxSec, cw.gapUnit)}" id="wc-gap-max">
+              <select class="cs-unit-sel" id="wc-gap-unit">
+                <option value="s"${cw.gapUnit === 's' ? ' selected' : ''}>秒</option>
+                <option value="min"${cw.gapUnit === 'min' ? ' selected' : ''}>分</option>
+                <option value="hour"${cw.gapUnit === 'hour' ? ' selected' : ''}>时</option>
+              </select>
             </div>
           </span>
         </div>
@@ -612,10 +631,19 @@ export async function walletSaveContactSettings() {
     };
     cw.shared = round2(clamp(num('wc-shared', cw.shared), 0, 99999999));
     cw.prob = Math.round(clamp(num('wc-prob', cw.prob), 0, 100));
-    let gMin = Math.max(1, Math.round(clamp(num('wc-gap-min', cw.gapMin), 1, 720)));
-    let gMax = Math.max(1, Math.round(clamp(num('wc-gap-max', cw.gapMax), 1, 720)));
-    if (gMin > gMax) { const tmp = gMin; gMin = gMax; gMax = tmp; }
-    cw.gapMin = gMin; cw.gapMax = gMax;
+    const unit = ($('wc-gap-unit') && $('wc-gap-unit').value) || 'hour';
+    const mul = gapMul(unit);
+    let gMin = num('wc-gap-min', cw.gapMinSec / mul);
+    let gMax = num('wc-gap-max', cw.gapMaxSec / mul);
+    if (!(gMin > 0)) gMin = 3600 / mul;
+    if (!(gMax > 0)) gMax = 14400 / mul;
+    let gMinSec = Math.max(1, Math.round(clamp(gMin * mul, 1, 2592000)));
+    let gMaxSec = Math.max(1, Math.round(clamp(gMax * mul, 1, 2592000)));
+    if (gMinSec > gMaxSec) { const tmp = gMinSec; gMinSec = gMaxSec; gMaxSec = tmp; }
+    cw.gapMinSec = gMinSec; cw.gapMaxSec = gMaxSec; cw.gapUnit = unit;
+    cw.gapMin = Math.max(1, Math.round(gMinSec / 3600));
+    cw.gapMax = Math.max(1, Math.round(gMaxSec / 3600));
+    if (cw.rpEnabled) cw.nextAt = now() + randInt(gMinSec, gMaxSec) * 1000;
     let inMin = round2(Math.max(0.01, num('wc-in-min', cw.inMin)));
     let inMax = round2(Math.max(0.01, num('wc-in-max', cw.inMax)));
     if (inMin > inMax) { const tmp = inMin; inMin = inMax; inMax = tmp; }
@@ -636,7 +664,7 @@ export function walletToggleRp() {
     const cw = await getContactWallet(cid);
     cw.rpEnabled = !cw.rpEnabled;
     if (cw.rpEnabled && (!cw.nextAt || cw.nextAt < now())) {
-      cw.nextAt = now() + randInt(cw.gapMin, cw.gapMax) * 3600000;
+      cw.nextAt = now() + randInt(cw.gapMinSec, cw.gapMaxSec) * 1000;
     }
     await dbPut('wallet', cw);
     const sw = $('wc-rp-switch');

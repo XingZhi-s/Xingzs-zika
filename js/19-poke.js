@@ -1,7 +1,7 @@
 // 拍一拍：两套文案池（我拍别人 / 对方拍我）+ 分组与批量导入 + 概率判定 + 浮层与系统提示行
 // 依赖：01-state.js / 02-core.js；联系人与状态数据按需动态引入，避免模块循环
 import { state, uid } from './01-state.js';
-import { $, closeModal, confirmDialog, dbGet, dbPut, escapeHtml, inputDialog, now, showModal, toast } from './02-core.js';
+import { $, closeModal, confirmDialog, dbGet, dbPut, escapeHtml, inputDialog, now, randInt, showModal, toast } from './02-core.js';
 
 const MINE_KEY = 'poke_mine_v1';
 const THEIRS_PREFIX = 'poke_theirs_';
@@ -92,6 +92,25 @@ export async function getPokeChance(cid) {
   return rec && typeof rec.chance === 'number' ? clampChance(rec.chance) : DEFAULT_CHANCE;
 }
 
+const POKE_UNIT_SEC = { s: 1, min: 60, hour: 3600 };
+function pokeMul(unit) { return POKE_UNIT_SEC[unit] || 3600; }
+function pokeGapFromRec(rec) {
+  const unit = (rec && (rec.gapUnit === 's' || rec.gapUnit === 'min')) ? rec.gapUnit : 'hour';
+  let min = rec && Number(rec.gapMinSec);
+  let max = rec && Number(rec.gapMaxSec);
+  if (!Number.isFinite(min)) min = 3600;
+  if (!Number.isFinite(max)) max = 3600;
+  min = Math.max(1, Math.round(min));
+  max = Math.max(min, Math.round(max));
+  return { min: Math.min(604800, min), max: Math.min(604800, max), unit };
+}
+export async function getPokeGap(cid) {
+  if (!cid) return { min: 3600, max: 3600, unit: 'hour' };
+  const key = CFG_PREFIX + cid;
+  await waitChain(key);
+  return pokeGapFromRec(await dbGet('meta', key));
+}
+
 function updateCfg(cid, patch) {
   const key = CFG_PREFIX + cid;
   return serialized(key, async () => {
@@ -169,6 +188,8 @@ export async function renderPokePage(kind) {
   let chanceCard = '';
   if (kind === 'theirs') {
     const chance = await getPokeChance(cid);
+    const gap = await getPokeGap(cid);
+    const gv = (sec) => Math.max(1, Math.round(sec / pokeMul(gap.unit)));
     try {
       const { getContact } = await import('./03-data.js');
       const c = await getContact(cid);
@@ -185,8 +206,23 @@ export async function renderPokePage(kind) {
           </div>
         </span>
       </div>
-      <button class="btn" style="width:100%;margin-top:10px;" onclick="pokeSaveChanceFromPage()">保存概率</button>
-      <div class="cs-hint">每小时判定一次，可调 0–100；睡觉类状态不会拍。保存后立即生效。</div>
+      <div class="cs-row cs-gap-row">
+        <span class="cs-label">判定间隔</span>
+        <span class="cs-value">
+          <div class="range-row" style="justify-content:flex-end;gap:6px;">
+            <input type="number" min="1" step="1" value="${gv(gap.min)}" id="poke-gap-min">
+            <span class="cs-unit">~</span>
+            <input type="number" min="1" step="1" value="${gv(gap.max)}" id="poke-gap-max">
+            <select class="cs-unit-sel" id="poke-gap-unit">
+              <option value="s"${gap.unit === 's' ? ' selected' : ''}>秒</option>
+              <option value="min"${gap.unit === 'min' ? ' selected' : ''}>分</option>
+              <option value="hour"${gap.unit === 'hour' ? ' selected' : ''}>时</option>
+            </select>
+          </div>
+        </span>
+      </div>
+      <button class="btn" style="width:100%;margin-top:10px;" onclick="pokeSaveSettingsFromPage()">保存拍一拍设置</button>
+      <div class="cs-hint">按设置的间隔（秒/分/时，最少 1 秒）判定一次，可调 0–100；睡觉类状态不会拍。保存后立即生效。</div>
     </div>`;
   }
 
@@ -384,6 +420,28 @@ export async function openPokeImport(kind) {
 }
 
 /* ============ 概率保存 ============ */
+export async function pokeSaveSettingsFromPage() {
+  const cid = state.currentContactSettingId;
+  if (!cid) return;
+  const n = Number($('poke-chance') ? $('poke-chance').value : '');
+  if (!Number.isFinite(n)) return toast('请输入 0–100 的数字');
+  const chance = clampChance(n);
+  const unit = ($('poke-gap-unit') && $('poke-gap-unit').value) || 'hour';
+  const mul = pokeMul(unit);
+  let mn = parseFloat($('poke-gap-min') ? $('poke-gap-min').value : '');
+  let mx = parseFloat($('poke-gap-max') ? $('poke-gap-max').value : '');
+  if (!(mn > 0)) mn = 3600 / mul;
+  if (!(mx > 0)) mx = 3600 / mul;
+  let minSec = Math.max(1, Math.round(mn * mul));
+  let maxSec = Math.max(1, Math.round(mx * mul));
+  if (minSec > maxSec) { const t = minSec; minSec = maxSec; maxSec = t; }
+  minSec = Math.min(604800, minSec);
+  maxSec = Math.min(604800, Math.max(minSec, maxSec));
+  await updateCfg(cid, { chance, gapMinSec: minSec, gapMaxSec: maxSec, gapUnit: unit, nextAt: now() + randInt(minSec, maxSec) * 1000 });
+  if ($('poke-chance')) $('poke-chance').value = String(chance);
+  toast(`拍一拍设置已保存：${chance}% · ${Math.round(minSec / mul)}~${Math.round(maxSec / mul)} ${unit === 's' ? '秒' : unit === 'min' ? '分' : '小时'}`);
+}
+
 export async function pokeSaveChanceFromPage() {
   const el = $('poke-chance');
   const v = el ? el.value : '';
@@ -490,7 +548,8 @@ export async function rollPokeFor(cid) {
       id: uid(), from: 'other', type: 'poke', content: line, time: t, replyTo: null, snapshot: null,
       read: true, readAt: t, replyAt: 0, replied: true, replyDone: true
     });
-    if (!chatOpen) cc.unread = (cc.unread || 0) + 1;
+    const { isContactMuted } = await import('./03-data.js');
+    if (!chatOpen && !isContactMuted(cc)) cc.unread = (cc.unread || 0) + 1;
     await saveContact(cc);
     return true;
   });
@@ -511,14 +570,15 @@ async function runPokeChecks() {
     const key = CFG_PREFIX + c.id;
     await waitChain(key);
     const rec = await dbGet('meta', key);
+    const gap = pokeGapFromRec(rec);
     if (!rec || !rec.nextAt) {
-      await updateCfg(c.id, { nextAt: t + HOUR });
+      await updateCfg(c.id, { nextAt: t + randInt(gap.min, gap.max) * 1000 });
       continue;
     }
     if (t < rec.nextAt) continue;
     // 还有未读的「我」的消息：本次不判定、也不消耗这次机会；等 Ta 读完后下一次巡检按原概率判定
     if (hasMyUnread(c)) continue;
-    await updateCfg(c.id, { nextAt: t + HOUR, lastAt: t });
+    await updateCfg(c.id, { nextAt: t + randInt(gap.min, gap.max) * 1000, lastAt: t });
     try { await rollPokeFor(c.id); } catch (e) {}
   }
 }

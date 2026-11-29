@@ -1,7 +1,7 @@
 // 依赖：02-core.js、03-data.js
 import { state, uid } from './01-state.js';
 import { $, dbGet, dbPut, escapeHtml, now, toast } from './02-core.js';
-import { getAllContacts, getStatusPool, openPage, renderContacts, saveContact } from './03-data.js';
+import { getAllContacts, getStatusPool, isContactMuted, openPage, renderContacts, saveContact } from './03-data.js';
 import { renderChatMessages } from './04-chat.js';
 
 /* ============ 经期记录（纯离线伪应用） ============
@@ -206,12 +206,11 @@ export async function checkPeriodReminders() {
         };
         c.messages = c.messages || [];
         c.messages.push(msg);
-        c.unread = (c.unread || 0) + 1;
+        if (!isContactMuted(c)) { c.unread = (c.unread || 0) + 1; fired = true; }
         await saveContact(c);
         p.sent.push(key);
         if (p.sent.length > 60) p.sent = p.sent.slice(-60);
         changed = true;
-        fired = true;
       }
     }
     if (changed) await savePeriod(p);

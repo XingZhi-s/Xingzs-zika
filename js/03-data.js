@@ -36,7 +36,10 @@ export async function saveTheme(t) { t.k = 'theme'; await dbPut('me', t); applyT
 // ============ 联系人读写 ============
 export async function getAllContacts() { return await dbAll('contacts'); }
 export async function getContact(id) { return await dbGet('contacts', id); }
-export async function saveContact(c) { await dbPut('contacts', c); }
+export async function saveContact(c) {
+  if (c && typeof c.muted !== 'boolean') c.muted = defaultMutedByName(c.name);
+  await dbPut('contacts', c);
+}
 export async function deleteContact(id) { await dbDel('contacts', id); }
 // 补算落库（并发安全）：在单个 readwrite 事务里与库内最新快照合并后写回，避免整对象回写覆盖并发写入。
 // base.msgIds：补算开始时的消息 id 集合；base.unread：补算开始时的未读数。
@@ -47,6 +50,7 @@ export async function deleteContact(id) { await dbDel('contacts', id); }
 //  4) unread 只叠加本轮增量，不覆盖并发已清零的红点。
 export async function saveContactMerged(c, base = {}) {
   if (!c || !c.id) return;
+  if (typeof c.muted !== 'boolean') c.muted = defaultMutedByName(c.name);
   const baseIds = base.msgIds instanceof Set ? base.msgIds : new Set(base.msgIds || []);
   const baseUnread = Number(base.unread) || 0;
   await dbUpdate('contacts', c.id, (fresh) => {
@@ -80,6 +84,7 @@ export async function saveContactMerged(c, base = {}) {
 // 用于补算中途必须立即落库、又不能丢本轮内存新消息与外部并发写入的场景（如来电提示）。
 export async function saveContactAppendOnly(c) {
   if (!c || !c.id) return;
+  if (typeof c.muted !== 'boolean') c.muted = defaultMutedByName(c.name);
   await dbUpdate('contacts', c.id, (fresh) => {
     if (!fresh) return undefined;
     const have = new Set((c.messages || []).map(m => m.id));
@@ -106,28 +111,30 @@ export async function clearContactUnread(cid) {
   return cleared;
 }
 
-// 主动消息间隔（小时）：默认 2~8；最小 1 小时，避免填 0 后每轮补算都触发
+// 主动消息间隔：内部统一按秒存（秒/分/时由界面换算）；默认 2~8 小时，最少 1 秒
 export function proactiveGapRange(c) {
   const s = (c && c.settings) ? c.settings : {};
-  let min = Number(s.proactiveGapMin);
-  let max = Number(s.proactiveGapMax);
-  if (!Number.isFinite(min)) min = 2;
-  if (!Number.isFinite(max)) max = 8;
+  const unit = (s.proactiveGapUnit === 's' || s.proactiveGapUnit === 'min') ? s.proactiveGapUnit : 'hour';
+  let min = Number(s.proactiveGapMinSec);
+  let max = Number(s.proactiveGapMaxSec);
+  if (!Number.isFinite(min)) min = (Number.isFinite(Number(s.proactiveGapMin)) ? Number(s.proactiveGapMin) : 2) * 3600;
+  if (!Number.isFinite(max)) max = (Number.isFinite(Number(s.proactiveGapMax)) ? Number(s.proactiveGapMax) : 8) * 3600;
   min = Math.max(1, Math.round(min));
   max = Math.max(min, Math.round(max));
-  return { min, max };
+  return { min: Math.min(604800, min), max: Math.min(604800, max), unit };
 }
 
-// 状态切换间隔（小时）：默认 2~8（与旧行为一致）；最小 1 小时；空值回落默认，倒序自动交换
+// 状态切换间隔：内部统一按秒存；默认 2~8 小时，最少 1 秒，倒序自动交换
 export function statusGapRange(c) {
   const s = (c && c.settings) ? c.settings : {};
-  let min = Number(s.statusGapMin);
-  let max = Number(s.statusGapMax);
-  if (!Number.isFinite(min)) min = 2;
-  if (!Number.isFinite(max)) max = 8;
+  const unit = (s.statusGapUnit === 's' || s.statusGapUnit === 'min') ? s.statusGapUnit : 'hour';
+  let min = Number(s.statusGapMinSec);
+  let max = Number(s.statusGapMaxSec);
+  if (!Number.isFinite(min)) min = (Number.isFinite(Number(s.statusGapMin)) ? Number(s.statusGapMin) : 2) * 3600;
+  if (!Number.isFinite(max)) max = (Number.isFinite(Number(s.statusGapMax)) ? Number(s.statusGapMax) : 8) * 3600;
   min = Math.max(1, Math.round(min));
   max = Math.max(min, Math.round(max));
-  return { min, max };
+  return { min: Math.min(604800, min), max: Math.min(604800, max), unit };
 }
 
 // ============ 状态大类（固定四类；数据按配置存，便于以后扩展第五类） ============
@@ -245,7 +252,7 @@ export async function normalizeContactStatus(c, pool) {
   // nextStatusAt 为主，nextStatusChangeAt 保留同步（旧数据/导入数据兼容）
   if (!c.nextStatusAt) {
     const gap = statusGapRange(c);
-    c.nextStatusAt = c.nextStatusChangeAt || (t + randInt(gap.min, gap.max) * 60 * 60 * 1000);
+    c.nextStatusAt = c.nextStatusChangeAt || (t + randInt(gap.min, gap.max) * 1000);
     changed = true;
   }
   if (c.nextStatusChangeAt !== c.nextStatusAt) { c.nextStatusChangeAt = c.nextStatusAt; changed = true; }
@@ -275,6 +282,7 @@ export function createEmptyContact(name) {
   return {
     id: uid(),
     name: name || '新联系人',
+    muted: defaultMutedByName(name || '新联系人'), // 免打扰：系统/测试默认开启
     createdAt: now(), // 用于「经期提醒过期不补」：在这轮提醒时间点之后新建的联系人不补发
     avatar: DEFAULT_AVATAR,
     // 默认状态从共享池的内置项里随机取（不再固定第一个）
@@ -315,6 +323,15 @@ export function createEmptyContact(name) {
     unread: 0,
     callSlots: null, // 当日来电槽位：{date, slots:[{contactId,time}]}
   };
+}
+
+export function isContactMuted(c) {
+  if (!c) return false;
+  if (typeof c.muted === 'boolean') return c.muted;
+  return c.name === '系统' || c.name === '测试';
+}
+export function defaultMutedByName(name) {
+  return name === '系统' || name === '测试';
 }
 
 // ============ 字卡池：自建 + 可选的内置池 ============
@@ -606,7 +623,7 @@ export async function openChat(contactId) {
   await normalizeContactStatus(c);
   c.unread = 0;
   if (c.missedCalls && c.missedCalls.length > 0) {
-    toast(`${c.name}有${c.missedCalls.length}个未接来电`);
+    if (!isContactMuted(c)) toast(`${c.name}有${c.missedCalls.length}个未接来电`);
     // 对齐：补算出问题或旧数据只有计数没有提示时，进入会话就补一条可见提示；
     // 已有未查看提示则直接复用，并把它们标记为已查看，避免下次进来重复插入
     const msgs = c.messages || (c.messages = []);
@@ -618,7 +635,7 @@ export async function openChat(contactId) {
         time: mt, replyTo: null, snapshot: null, read: true, readAt: mt, replyAt: 0, replied: true,
         sysKey: 'missed:' + c.missedCalls[c.missedCalls.length - 1], sysAck: false
       });
-      c.unread = (c.unread || 0) + 1;
+      if (!isContactMuted(c)) c.unread = (c.unread || 0) + 1;
     }
     for (const m of msgs) {
       if (m.sysKey && String(m.sysKey).startsWith('missed:')) m.sysAck = true;
