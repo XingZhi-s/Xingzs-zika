@@ -207,7 +207,8 @@ export function anniversaryView(a) {
   if (days < 0) return { cls: 'anni-countdown', text: `还有${-days}天` };
   return { cls: 'anni-countdown', text: `已经${days}天` };
 }
-// 图片压缩
+// 图片压缩：统一 canvas 编码为 WebP（保留透明通道）
+// maxSide / quality 由各功能按自己的尺寸规格传入，这里不做统一覆盖
 export function compressImage(file, maxSide=1280, quality=0.8) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -217,11 +218,15 @@ export function compressImage(file, maxSide=1280, quality=0.8) {
         let w = img.width, h = img.height;
         if (w > h && w > maxSide) { h = h * maxSide / w; w = maxSide; }
         else if (h >= w && h > maxSide) { w = w * maxSide / h; h = maxSide; }
+        w = Math.max(1, Math.round(w));
+        h = Math.max(1, Math.round(h));
         const canvas = document.createElement('canvas');
         canvas.width = w; canvas.height = h;
         const ctx = canvas.getContext('2d');
+        // 不铺底色，透明区域原样保留
+        ctx.clearRect(0, 0, w, h);
         ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', quality));
+        resolve(canvasToWebp(canvas, quality));
       };
       img.onerror = reject;
       img.src = e.target.result;
@@ -229,6 +234,11 @@ export function compressImage(file, maxSide=1280, quality=0.8) {
     reader.onerror = reject;
     reader.readAsDataURL(file);
   });
+}
+// canvas → WebP；极老浏览器不支持 WebP 编码时回退 PNG（仍保留透明，绝不转 JPEG）
+function canvasToWebp(canvas, quality) {
+  const out = canvas.toDataURL('image/webp', quality);
+  return /^data:image\/webp/i.test(out) ? out : canvas.toDataURL('image/png');
 }
 export function estimateSizeMB(str) {
   return (new Blob([str]).size / 1024 / 1024).toFixed(2);

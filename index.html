@@ -134,6 +134,33 @@ a { text-decoration:none; color:inherit; }
   }
 }
 
+/* ========== 登录门禁 ========== */
+#login-screen {
+  position:fixed; inset:0; z-index:9998;
+  display:flex; align-items:center; justify-content:center;
+  padding:24px; background:var(--bg-color);
+}
+#login-screen::before {
+  content:""; position:absolute; inset:0;
+  background:radial-gradient(circle at 50% 38%, color-mix(in srgb, var(--theme-color) 20%, transparent) 0%, transparent 62%);
+}
+.login-card {
+  position:relative; width:100%; max-width:340px;
+  background:var(--card-bg); border-radius:18px;
+  box-shadow:var(--shadow); padding:28px 22px 24px;
+}
+.login-brand {
+  width:56px; height:56px; margin:0 auto 14px; border-radius:50%;
+  background:var(--theme-light); color:var(--theme-color);
+  display:flex; align-items:center; justify-content:center;
+}
+.login-brand svg { width:28px; height:28px; }
+.login-title { text-align:center; font-size:20px; font-weight:600; letter-spacing:.16em; text-indent:.16em; }
+.login-sub { text-align:center; font-size:12px; color:var(--text-secondary); margin:6px 0 20px; }
+.login-input { margin-bottom:12px; }
+.login-error { min-height:18px; font-size:12px; color:var(--danger); margin:0 0 6px; }
+.login-btn { width:100%; }
+
 /* DIY / Todo 浮层（从底部弹出/全屏弹窗手机） */
 .diy-panel {
   position: fixed; inset: 0; z-index: 9000;
@@ -2072,6 +2099,20 @@ input[type=color] { width:44px; height:44px; border:2px solid var(--border-color
     <div class="splash-line"><i></i></div>
   </div>
 </div>
+<!-- ========== 登录门禁：未登录时盖住主界面 ========== -->
+<div id="login-screen" class="hide">
+  <div class="login-card">
+    <div class="login-brand"><svg class="i"><use href="#icon-star"/></svg></div>
+    <div class="login-title">星之匙</div>
+    <div class="login-sub">请输入账号密码进入</div>
+    <form id="login-form" autocomplete="off">
+      <input class="input login-input" id="login-account" type="text" placeholder="账号" autocomplete="username">
+      <input class="input login-input" id="login-password" type="password" placeholder="密码" autocomplete="current-password">
+      <div class="login-error" id="login-error"></div>
+      <button class="btn login-btn" type="submit">进入</button>
+    </form>
+  </div>
+</div>
 <!-- ========== SVG 图标库（不显示，供引用） ========== -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
@@ -3005,6 +3046,12 @@ input[type=color] { width:44px; height:44px; border:2px solid var(--border-color
           <div style="font-size:13px;color:var(--text-secondary);line-height:1.7;margin-bottom:10px;">从 JSON 备份文件恢复。选择文件后会先显示导出时间、版本、所含类别与条数，确认后才写入；文件里没有的类别保持原样，失败自动回滚。</div>
           <button class="btn btn-outline" style="width:100%;" onclick="document.getElementById('setting-import-file').click()"><svg class="i i-sm" style="margin-right:6px;"><use href="#icon-upload"/></svg> 选择备份文件导入</button>
           <input type="file" accept="application/json,.json" id="setting-import-file" class="hide" onchange="backupDoImport(this)">
+        </div>
+
+        <div class="cs-card" style="margin:0 16px 16px;">
+          <div class="section-title">登录账号</div>
+          <div style="font-size:13px;color:var(--text-secondary);line-height:1.7;margin-bottom:10px;">当前账号：<span id="login-account-label">—</span></div>
+          <button class="btn btn-danger" style="width:100%;" onclick="logout()">退出登录</button>
         </div>
 
         <div style="height:20px;"></div>

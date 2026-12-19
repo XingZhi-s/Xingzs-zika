@@ -20,6 +20,7 @@ import { backFromMyPoke, backFromPokeTheirs, closePokePanel, doPokeFromPanel, in
 import { initRecallModule, recallMine, recallSaveChance, recallSaveSettings, toggleRecallEnabled } from './20-recall.js';
 import { backFromQaDetail, backFromQaList, closeQaPanel, initQaModule, openQaDetail, openQaList, openQaPanel, qaAddOption, qaOptionInput, qaPickMine, qaRemoveOption, submitQa } from './21-qa.js';
 import { backFromBackupPage, backupDoExport, backupDoImport, backupToggleCat, openBackupPage } from './22-backup.js';
+import { initAuthGate, logout } from './00-auth.js';
 
 export function enqueueTask(fn) {
   return new Promise((resolve, reject) => {
@@ -515,6 +516,53 @@ async function periodicCheck() {
 // ============ 开屏控制：等应用真正就绪后再淡出 ============
 const SPLASH_MIN_MS = 2000;  // 最短展示：日月交替 1.8s 放完后再留一拍
 const SPLASH_MAX_MS = 8000;  // 最长兜底，初始化卡死时也会退出开屏
+// 首屏图片（头像 / 壁纸 / 横幅等）解码：单张最多等 2.5s，坏图或超时直接放行，
+// 避免个别图片出错时把开屏拖到最长兜底时间。
+const FIRST_SCREEN_IMG_TIMEOUT = 2500;
+function firstScreenImageUrls(theme) {
+  const urls = new Set();
+  const add = (u) => {
+    if (typeof u === 'string' && /^(data:image|blob:|https?:)/.test(u)) urls.add(u);
+  };
+  // 首屏 DOM 里已有的图片：我的头像、联系人头像、首页方形图/贴纸等
+  document.querySelectorAll('#home-avatar, #sidebar-avatar, #me-avatar, #page-home img, #sidebar-contacts img, #mobile-contacts img')
+    .forEach(img => {
+      const raw = img.getAttribute('src');
+      if (!raw) return;
+      try { add(img.currentSrc || new URL(raw, location.href).href); } catch (e) { add(raw); }
+    });
+  if (theme) {
+    add(theme.homeBg);
+    add(theme.homeBanner);
+    add(theme.homeSquareImg);
+    add(theme.pageBg);
+    add(theme.frameBg);
+    add(theme.contentBg);
+    if (theme.background && theme.background.type === 'image') add(theme.background.value);
+  }
+  return Array.from(urls);
+}
+function decodeFirstScreenImage(url) {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, FIRST_SCREEN_IMG_TIMEOUT);
+    const img = new Image();
+    img.onload = () => { if (img.decode) img.decode().then(finish, finish); else finish(); };
+    img.onerror = finish;
+    img.src = url;
+  });
+}
+async function waitFirstScreenImages(theme) {
+  const urls = firstScreenImageUrls(theme);
+  if (!urls.length) return;
+  await Promise.all(urls.map(decodeFirstScreenImage));
+}
 const _splashT0 = performance.now();
 let _splashDismissed = false;
 function dismissSplash() {
@@ -580,9 +628,9 @@ async function initApp() {
   try { await enqueueTask(() => checkPeriodReminders()); } catch (e) { console.warn('经期提醒检查失败：', e); }
   // 全应用请求持久化存储（不阻塞启动，失败只记录）
   requestPersistStorage().catch(() => {});
-  // 渲染联系人列表
-  renderContacts();
-  renderLetterList();
+  // 渲染联系人列表（首屏数据，必须渲染完成后再撤开屏）
+  await renderContacts();
+  await renderLetterList();
   renderThemeUI(theme);
   renderStorageStats();
   renderGlobalStorage().catch(() => {});
@@ -648,9 +696,9 @@ async function initApp() {
   window.addEventListener('pagehide', () => { persistCallState(); });
   // DIY 变量应用
   applyDIYVariables(theme);
-  // 首页
-  renderHomeAvatar();
-  renderTodos();
+  // 首页（等头像 / 壁纸 / 待办真正渲染完）
+  await renderHomeAvatar();
+  await renderTodos();
   // 手机桌面左右滑动双页
   initHomeSwiper();
   // 心情日历 & 灵感随记模块初始化
@@ -667,7 +715,8 @@ async function initApp() {
   // 每 30 秒检查待办提醒
   setInterval(checkTodoReminders, 30_000);
   setTimeout(checkTodoReminders, 2000);
-  // 数据加载与首屏渲染都已完成：等两帧确保已绘制，再收起开屏
+  // 等壁纸、头像等首屏图片解码完成，再等两帧确认首帧已绘制，最后收起开屏
+  await waitFirstScreenImages(theme);
   requestAnimationFrame(() => requestAnimationFrame(finishSplash));
 }
 
@@ -730,11 +779,16 @@ function setupPageScrollContainers() {
 window.addEventListener('DOMContentLoaded', () => {
   installSelectionGuards();
   setupPageScrollContainers();
-  initApp().catch(e => {
-    console.error(e);
-    toast('初始化失败：' + e.message);
-    finishSplash();
-  });
+  const startApp = () => {
+    initApp().catch(e => {
+      console.error(e);
+      toast('初始化失败：' + e.message);
+      finishSplash();
+    });
+  };
+  // 先过登录门禁：已登录直接启动，未登录先显示登录页，通过后再启动
+  if (initAuthGate(startApp)) startApp();
+  else finishSplash();
 });
 
 // ======== 以下为 HTML 内联事件（onclick 等）直接调用的函数：ES Module 下必须挂载到 window ========
@@ -866,6 +920,7 @@ window.editMyName = editMyName;
 window.editStatus = editStatus;
 window.escapeHtml = escapeHtml;
 window.exitChatMode = exitChatMode;
+window.logout = logout;
 window.flipDivineCard = flipDivineCard;
 window.toggleDivineMeaning = toggleDivineMeaning;
 window.dvImgError = dvImgError;

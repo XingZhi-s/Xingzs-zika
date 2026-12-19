@@ -803,7 +803,7 @@ export async function deleteTodo(id) {
 export async function openTodoEditor() { $('todo-panel').classList.add('show'); renderTodos(); }
 export function closeTodoPanel() { $('todo-panel').classList.remove('show'); }
 export function renderTodos() {
-  getTodos().then(list => {
+  return getTodos().then(list => {
     // 首页 mini list（最多前 4 条未完成）
     const mini = $('todo-mini-list');
     if (mini) {
