@@ -1,10 +1,22 @@
 // 依赖：03-data.js
 import { DEFAULT_AVATAR, state, uid } from './01-state.js';
-import { $, anniversaryView, closeModal, compressImage, confirmDialog, defaultAnniMode, escapeHtml, formatTime, inputDialog, now, pick, randInt, showModal, toast } from './02-core.js';
+import { $, anniversaryView, closeModal, compressImage, confirmDialog, dbUpdate, defaultAnniMode, escapeHtml, formatTime, inputDialog, now, pick, randInt, showModal, toast } from './02-core.js';
 import { applyNickname, clearContactUnread, getContact, getContactCardPool, getCurrentReplyRate, getMe, getReplyRateOf, getStatusCategories, getStatusPool, isContactMuted, renderContacts, saveContact } from './03-data.js';
 import { recordCardUsage } from './17-card-usage.js';
 import { getMyAvatarFor } from './18-my-avatar.js';
 import { openPokePanel } from './19-poke.js';
+
+/* =======================================================================
+   对方消息小字「指向·X　意图·Y」的意图池（加词改这里即可）
+   单池：指向和意图是两个互不相关的随机，指向 50% 你 / 50% 我，意图从下面这一池里纯随机取，
+   不做语义绑定（「指向·我　意图·关心你」是允许的），连续抽到同一句也照常显示
+   抽中的结果会跟着消息一起存（m.intent），之后任何渲染/滚动都只读不掷
+   ======================================================================= */
+const INTENT_POOL = [
+  '关心你', '想和你多说话', '提醒你', '想你了', '哄你', '夸你', 
+  '担心你', '想一个人待会', '自言自语', '心里话','牵挂你','心疼你','回应你','正在听','想告诉你我的心情','想传达我的想念',
+  '安慰你','回应',''
+];
 
 // 给联系人c的消息做级联已读：把最新一条"我发出的消息"及其之前所有我发出的都标已读
 export function cascadeReadFromMe(cc, upToMsgId) {
@@ -22,6 +34,42 @@ export function cascadeReadFromMe(cc, upToMsgId) {
   return changed;
 }
 
+// ============ 联系人气泡下方「指向·X　意图·Y」小字 ============
+// 每条对方消息只掷一次：结果写进消息自身的 m.intent（{text,to}），之后任何渲染/滚动都只读不掷，
+// 保证同一条消息的小字永远一致。词表见文件顶部 INTENT_POOL。
+// 掷一条意图：指向与意图是两个独立随机——指向 50% 你 / 50% 我；意图从单池纯随机，与指向无关
+function rollIntent() {
+  const to = Math.random() < 0.5 ? '你' : '我';
+  return { text: INTENT_POOL[Math.floor(Math.random() * INTENT_POOL.length)], to };
+}
+// 给还没有 intent 的对方消息补掷（只补不重掷）：先在内存对象上落值供本次渲染用，
+// 再按消息 id 合并写库，不整对象回写，避免覆盖渲染期间并发写入的消息/回复。
+async function ensureMsgIntents(c) {
+  const msgs = c && c.messages;
+  if (!msgs || !msgs.length) return;
+  const fresh = [];
+  for (const m of msgs) {
+    if (!m || m.from !== 'other' || m.intent) continue;
+    // 系统提示（未接来电/通话结局/来信提醒等）不是对方真正说的话，不挂小字
+    if (m.type === 'poke' || m.recalled || m.sysKey || m.callDir) continue;
+    m.intent = rollIntent();
+    fresh.push({ id: m.id, intent: m.intent });
+  }
+  if (!fresh.length) return;
+  try {
+    await dbUpdate('contacts', c.id, (stored) => {
+      if (!stored || !Array.isArray(stored.messages)) return undefined;
+      const map = new Map(fresh.map(x => [x.id, x.intent]));
+      let hit = false;
+      for (const m of stored.messages) {
+        const it = m && map.get(m.id);
+        if (it && !m.intent) { m.intent = it; hit = true; }
+      }
+      return hit ? stored : undefined;
+    });
+  } catch (e) { /* 落库失败不阻塞渲染，下次渲染会再次补掷 */ }
+}
+
 // ============ 聊天消息渲染（支持懒加载：最后50条，往上滑加载更多） ============
 export async function renderChatMessages(contactId, scrollToBottom=false) {
   // 切换联系人时清空引用条（同一联系人刷新不动）
@@ -31,6 +79,7 @@ export async function renderChatMessages(contactId, scrollToBottom=false) {
   }
   const [c, me, myAv] = await Promise.all([getContact(contactId), getMe(), getMyAvatarFor(contactId)]);
   if (!c) return;
+  await ensureMsgIntents(c);
   const box = $('chat-messages');
   const msgs = c.messages || [];
   const lmState = state.loadMoreState[contactId] || { pageSize: 50 };
@@ -78,6 +127,7 @@ export async function renderChatIncremental(contactId, opts = {}) {
   if (!box) return;
   const [c, me, myAv] = await Promise.all([getContact(contactId), getMe(), getMyAvatarFor(contactId)]);
   if (!c) return;
+  await ensureMsgIntents(c);
   const msgs = c.messages || [];
   const lmState = state.loadMoreState[contactId] || { pageSize: 50 };
   const showCount = Math.min(msgs.length, lmState.pageSize);
@@ -427,12 +477,19 @@ export function renderMsg(m, contactId, contactName, allMsgs, myAvatar, otherAva
   // 时间戳和已读
   const timeHtml = `<div class="msg-time">${formatTime(m.time)}</div>`;
   const readHtml = isMe ? `<div class="msg-read">${m.read ? '已读' : '未读'}</div>` : '';
+  // 对方消息：气泡下方、时间戳上方多一行更小的「指向·X　意图·Y」，只读已存下的 m.intent，不重掷
+  const intentHtml = (!isMe && m.intent && m.intent.text)
+    ? `<div class="msg-intent"><span>指向·${escapeHtml(m.intent.to)}</span><span>意图·${escapeHtml(m.intent.text)}</span></div>`
+    : '';
   const avImg = isMe
     ? `<img class="msg-avatar" src="${escapeHtml(myAvatar||DEFAULT_AVATAR)}" alt="">`
     : `<img class="msg-avatar" src="${escapeHtml(otherAvatar||DEFAULT_AVATAR)}" alt="">`;
   // 结构：引用块独立占第一行；主气泡（含图片/卡片）在第二行，头像只在第二行与气泡顶边对齐；时间/已读在第三行
   const mainHtml = `<div class="msg-main">${contentHtml}</div>`;
-  const metaHtml = `<div class="msg-meta">${timeHtml}${readHtml}</div>`;
+  // 我这一侧保持原样；对方消息在气泡下方、时间戳上方多一行更小的「指向·X　意图·Y」
+  const metaHtml = isMe
+    ? `<div class="msg-meta">${timeHtml}${readHtml}</div>`
+    : `<div class="msg-meta${intentHtml ? ' has-intent' : ''}">${intentHtml}${timeHtml}${readHtml}</div>`;
   if (isMe) {
     // 我：气泡在左，头像在右
     return `<div class="${wrapClass}" data-msgid="${escapeHtml(m.id)}" data-from="${m.from}" data-type="${m.type}">
@@ -551,12 +608,11 @@ export function bindLongpress(container) {
     if (menu && !menu.classList.contains('hide') && !menu.contains(e.target)) menu.classList.add('hide');
   }, true);
 }
+// 我发出的消息全部可撤回：不限条数、不限时间（已撤回的、拍一拍这类行不出现入口）
 function canRecallRow(row) {
   if (!row || row.dataset.from !== 'me') return false;
-  if (row.dataset.type === 'poke' || row.dataset.type === 'recall' || row.dataset.type === 'qa') return false;
-  const mine = Array.from(document.querySelectorAll('#chat-messages .msg-row[data-from="me"]'))
-    .filter(el => el.dataset.type !== 'poke' && el.dataset.type !== 'recall');
-  return mine.slice(-5).indexOf(row) !== -1;
+  if (row.dataset.type === 'poke' || row.dataset.type === 'recall') return false;
+  return true;
 }
 export function showLongpressMenu(row, x, y) {
   if (!row) return;
@@ -568,9 +624,11 @@ export function showLongpressMenu(row, x, y) {
   if (canRecallRow(row)) {
     const d = document.createElement('div');
     d.setAttribute('onclick', "recallMsg('" + id + "')");
-    d.style.cssText = 'display:flex;align-items:center;gap:8px;';
+    // 顺序：引用 → 撤回 → 删除（撤回跟在引用后面并留出间距，避免想引用却点到撤回；
+    // 菜单项之间本就有分隔线，这里再加一点上间距拉开距离）
+    d.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:6px;';
     d.innerHTML = '<svg class="i i-sm" style="transform:scaleX(-1);"><use href="#icon-back"/></svg> 撤回';
-    menu.insertBefore(d, menu.firstChild);
+    menu.insertBefore(d, menu.children[1] || null);
   }
   menu.classList.remove('hide');
   // 定位

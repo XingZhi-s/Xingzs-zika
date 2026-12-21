@@ -34,7 +34,12 @@ export async function getTheme() {
 export async function saveTheme(t) { t.k = 'theme'; await dbPut('me', t); applyTheme(t); }
 
 // ============ 联系人读写 ============
-export async function getAllContacts() { return await dbAll('contacts'); }
+export async function getAllContacts() {
+  const list = await dbAll('contacts');
+  // 缓存各联系人的聊天背景，切换会话时可同步上屏（见 applyChatBgSync）
+  for (const c of list) rememberChatBg(c);
+  return list;
+}
 export async function getContact(id) { return await dbGet('contacts', id); }
 export async function saveContact(c) {
   if (c && typeof c.muted !== 'boolean') c.muted = defaultMutedByName(c.name);
@@ -608,7 +613,14 @@ export function exitChatMode() {
   }
 }
 // ============ 打开聊天 ============
+// 会话切换序号：连续快速切换时，只有最后一次 openChat 允许写背景，
+// 防止先发起、后返回的旧会话把已切走的背景又盖回来
+let _chatOpenSeq = 0;
 export async function openChat(contactId) {
+  const seq = ++_chatOpenSeq;
+  // 同步先切背景：下面的补算 / 读库 / 渲染消息都是异步的，
+  // 若等它们完成再应用背景，这期间画面上仍是上一个联系人的背景
+  if (contactId) applyChatBgSync(contactId);
   // A26：进入聊天页之前一次性完成补算并落库，进入后不再二次插入
   if (typeof window.__runCatchUp === 'function') {
     try { await window.__runCatchUp(contactId); } catch (e) { console.warn('进入聊天前补算失败：', e); }
@@ -667,7 +679,8 @@ export async function openChat(contactId) {
     : '';
   state.loadMoreState[contactId] = { loaded: false, pageSize: 50 };
   await renderChatMessages(contactId, true);
-  applyChatBg(c);
+  // 期间又切到别的会话时本次结果已过期，背景以最新会话为准
+  if (seq === _chatOpenSeq) applyChatBg(c);
   renderStickerPanel();
   $('chat-input-box').value = '';
   autoResize($('chat-input-box'));
@@ -678,22 +691,40 @@ export function tierColor(t) {
   const r = (typeof t === 'number') ? t : (tierMap[t] != null ? tierMap[t] : 50);
   return rateColor(r);
 }
-export function applyChatBg(c) {
+// 聊天背景内存缓存：按联系人记一份背景设置，切换会话时无需等异步读库即可上屏
+const _chatBgCache = new Map();
+function rememberChatBg(c) {
+  if (!c || !c.id) return;
+  const s = c.settings || {};
+  _chatBgCache.set(c.id, { bg: s.chatBackground || null, pos: s.chatBgPos || 'center' });
+}
+// 背景写盘：联系人单独设置的聊天背景以行内 !important 写入，优先级高于全局主题背景 / 全局自定义 CSS；
+// 无专属背景时清空行内，回落到全局背景 / 桌面壁纸
+function writeChatBg(bg, pos) {
   const msgs = $('chat-messages');
   if (!msgs) return;
-  const bg = c.settings && c.settings.chatBackground;
-  const pos = (c.settings && c.settings.chatBgPos) || 'center';
   let val = '';
   if (bg) {
     if (bg.type === 'color') val = bg.value;
     else if (bg.type === 'image') val = `url("${bg.value}") ${pos}/cover no-repeat fixed`;
   }
-  // 防覆盖：联系人单独设置的聊天背景以行内 !important 写入，优先级高于全局主题背景 / 全局自定义 CSS
   if (val) msgs.style.setProperty('background', val, 'important');
   else {
     msgs.style.removeProperty('background');
     msgs.style.removeProperty('background-image');
   }
+}
+export function applyChatBg(c) {
+  const s = (c && c.settings) || {};
+  rememberChatBg(c);
+  writeChatBg(s.chatBackground, s.chatBgPos || 'center');
+}
+// 切换会话时同步应用背景：命中缓存就用该联系人的背景；未命中（新建/未加载的联系人）
+// 先清空行内背景，绝不沿用上一个联系人的背景
+function applyChatBgSync(id) {
+  const hit = _chatBgCache.get(id);
+  if (hit) writeChatBg(hit.bg, hit.pos);
+  else writeChatBg(null, 'center');
 }
 export function getCurrentReplyRate(c) {
   if (!c.statusList || !c.status) return 50; // 默认50%

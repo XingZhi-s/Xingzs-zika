@@ -291,8 +291,22 @@ export async function restoreCallState() {
   const cid = saved.contactId;
   const type = saved.type === 'video' ? 'video' : 'voice';
   const name = c.name, av = c.avatar || DEFAULT_AVATAR;
-  // 未接通的振铃状态超过 60 秒视为陈旧残留（页面被直接杀掉等），清除不恢复
-  if (!saved.connected && now() - (saved.savedAt || 0) > 60 * 1000) { clearPersistedCall(); return; }
+  // 未接通的振铃状态超过 60 秒视为陈旧残留（页面被直接杀掉等）：
+  // 不再静默丢弃，先补一条通话记录再清除，保证这通电话仍留在聊天记录里。
+  if (!saved.connected && now() - (saved.savedAt || 0) > 60 * 1000) {
+    if (saved.incoming) {
+      pushMissedCall(c, saved.savedAt || now());
+      await saveContact(c);
+      renderContacts();
+    } else {
+      const callKey = saved.callKey || ('call:' + cid + ':' + (saved.startTime || now()));
+      pushCallEndSys(c, callKey + ':canceled', '（已取消呼叫）', 'out');
+      await saveContactAppendOnly(c);
+      if (state.currentContactId === cid) renderChatMessages(cid, true);
+    }
+    clearPersistedCall();
+    return;
+  }
   state.callState = {
     type, contactId: cid,
     callKey: saved.callKey || '',
@@ -310,15 +324,11 @@ export async function restoreCallState() {
   const statusText = state.callState.connected ? '通话中…'
     : (state.callState.incoming ? `来电中…（${type==='video'?'视频':'电话'}）` : `正在${type==='video'?'视频':'电话'}呼叫…`);
   if (state.callState.connected) {
-    // 来电已接起但页面离线太久：无法确认真实结束时刻，静默清理，绝不伪造「已通话 xx 分」
-    if (state.callState.incoming && now() - (saved.savedAt || 0) > 60 * 1000) {
-      state.callState = null;
-      clearPersistedCall();
-      return;
-    }
     const elapsed = Math.floor((now() - state.callState.startTime) / 1000);
     if (state.callState.incoming) {
-      // 来电：用户接起后按真实经过时间计时，不预设时长、不自动挂断
+      // 来电：用户接起后按真实经过时间计时，不预设时长、不自动挂断。
+      // 后台只是冻结页面，不等于通话结束：回前台一律恢复成「通话中」，
+      // 不能因为 savedAt 超过 60 秒就把仍在进行的通话判成挂断。
       showCallScreen({ name, avatar: av, status: statusText, showAnswer: false, timer: true });
       updateCallStatus('通话中…', true);
       updateCallTimer(elapsed);
@@ -330,7 +340,8 @@ export async function restoreCallState() {
         const mm = String(Math.floor(dur/60)).padStart(2,'0'), ss = String(dur%60).padStart(2,'0');
         const callKey = state.callState.callKey || ('call:' + cid + ':' + state.callState.startTime);
         pushCallEndSys(c, callKey + ':remote', `${type==='video' ? '（视频已通话 ' : '（已通话 '}${mm}:${ss}）`, 'out');
-        await saveContact(c);
+        // 只增不减地落库：这通电话的结局必须留下，且不覆盖期间并发写入的聊天消息
+        await saveContactAppendOnly(c);
         state.callState = null;
         clearPersistedCall();
         if (state.currentContactId === cid) renderChatMessages(cid, true);

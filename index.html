@@ -1230,6 +1230,10 @@ a { text-decoration:none; color:inherit; }
 .msg-sticker { max-width:140px; max-height:180px; border-radius:8px; }
 .msg-time { font-size:10px; color:var(--text-secondary); padding:0 4px; }
 .msg-read { font-size:10px; color:var(--text-secondary); padding:0 4px; }
+/* 对方消息小字：夹在气泡与时间戳之间，比时间戳再小一号；只占 meta 行，不外扩气泡 */
+.msg-row.other:not(.msg-center) .msg-meta.has-intent { flex-direction:column; align-items:flex-start; gap:1px; max-width:100%; }
+.msg-intent { display:flex; align-items:center; gap:10px; max-width:100%; padding:0 4px; font-size:9px; line-height:1.25; color:var(--text-secondary); opacity:.85; white-space:nowrap; overflow:hidden; }
+.msg-intent > span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
 .msg-choice { padding:12px 14px; background:var(--theme-light); border-radius:14px; margin-top:6px; font-size:13px; display:flex; flex-direction:column; gap:10px; }
 .msg-choice-question { font-weight:700; margin:0; color:var(--theme-color); font-size:14px; display:flex; align-items:flex-start; gap:6px; }
 .msg-choice-question svg { flex-shrink:0; margin-top:2px; }
