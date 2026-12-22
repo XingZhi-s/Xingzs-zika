@@ -2,7 +2,7 @@
 import { _taskQueue, DEFAULT_AVATAR, state, uid } from './01-state.js';
 import { $, closeModal, dbAll, dbDel, dbGet, dbPut, defaultAnniMode, escapeHtml, now, openDB, pick, randInt, showModal, toast } from './02-core.js';
 import { applyNickname, applyTheme, backFromApp, backFromChat, createNewContact, exitChatMode, getAllContacts, getContactCardPool, getCurrentReplyRate, getStatusCategories, getStatusPool, getTheme, isContactMuted, normalizeContactStatus, openChat, openContactSettingsFromChatDirect, openPage, proactiveGapRange, recordStatusWindow, renderContacts, renderMeBrief, saveContact, saveContactMerged, statusGapRange } from './03-data.js';
-import { addAnni, addChoiceOpt, appendReplyMessages, autoResize, cascadeReadFromMe, clearQuoteReply, closeImgPreview, delAnni, deleteMsg, editAnni, jumpToMsg, onChatKeydown, openAnniversary, openChoice, pickQuoteId, pickReplyCount, previewImg, processChoiceQuestions, processStickerRecycle, quoteReply, renderChatIncremental, renderChatMessages, replyCountRange, sendImageMessage, sendTextMessage, setContactAnni, toggleChatMenu, toggleAnniPin, triggerReply } from './04-chat.js';
+import { addAnni, addChoiceOpt, appendReplyMessages, autoResize, cascadeReadFromMe, clearQuoteReply, closeImgPreview, delAnni, deleteMsg, editAnni, jumpToMsg, onChatKeydown, openAnniversary, openChoice, pickQuoteId, pickReplyCount, previewImg, previewImgEl, processChoiceQuestions, processStickerRecycle, quoteReply, renderChatIncremental, renderChatMessages, replyCountRange, sendImageMessage, sendTextMessage, setContactAnni, toggleChatMenu, toggleAnniPin, triggerReply } from './04-chat.js';
 import { answerIncoming, backLetterDetail, backLetterList, composeLetterToCurrent, deleteCurrentLetter, ensureLetterDay, genLetterContent, makeCall, openLetterCompose, openLetterDetail, openLetterInbox, persistCallState, pushMissedCall, rejectIncoming, renderLetterList, restoreCallState, sendLetter, showIncomingCall, toggleCallMic, toggleCallMinimize } from './05-call-letter.js';
 import { addCard, addLibStickers, addMyStickers, applyCustomColor, applyPresetBg, applyPresetColor, backFromCardLib, backFromChatSearch, backFromContactSetting, backFromStickerLib, createCardGroup, csAddStatus, csDeleteContact, csEditMyNickname, csEditName, csResetBg, csSaveCallRate, csSaveProactive, csSaveReply, csSaveStatusGap, csSaveStickerRecycle, csSearchChat, csSearchChatRender, csSearchJump, csSetBgPos, csSetSplit, csToggleIncomingCall, csToggleLetter, csToggleBuiltinCards, csToggleProactive, csToggleStatusAuto, csUpdateAvatar, csUploadBg, deleteCard, deleteCardGroup, deleteLibSticker, deleteMySticker, deleteStatus, editCard, editCardGroup, editMyName, editStatus, filterCardLib, openBatchImport, openCardLib, openContactSetting, openContactSettingsList, openMyStickers, openStickerLib, quickAddMyStickers, renderStkLibGrid, renderThemeUI, resetBg, saveCustomCSS, sendStickerAndClose, setBgPos, setStatusCurrent, toggleCardGroup, toggleStatusHelp, toggleStickerPanel, updateMyAvatar, uploadBg, closeStickerPanel } from './06-ui.js';
 import { applyDIYVariables, checkTodoReminders, clearHomeDecos, closeDecoEditor, closeDIY, closeDiyPage, closeTodoPanel, deleteHomeDeco, deleteTodo, openDecoEditor, openDiyPage, openHomeStickerUploader, openTodoEditor, pickDIYImage, previewDIYFontSize, promptTodoAdd, renderHomeAvatar, saveDIYFontSize, renderStorageStats, renderTodos, resetDIYAll, resetDIYItem, resetDIYSection, saveHomeFreeText, setDIYColor, setDiyMode, setDIYText, toggleTodo, uploadHomeBanner, applyCustomCSS, clearBubbleCSS, clearCustomCSS, resetHomeBg, saveBubbleCSS, uploadHomeBg, uploadHomeSquareImg } from './07-diy-todo.js';
@@ -19,8 +19,9 @@ import { csResetMyAvatar, csUpdateMyAvatar } from './18-my-avatar.js';
 import { backFromMyPoke, backFromPokeTheirs, closePokePanel, doPokeFromPanel, initPokeModule, openMyPoke, openPokeImport, openPokePanel, openPokeTheirs, pokeAddGroup, pokeAddLine, pokeDeleteGroup, pokeDeleteLine, pokeEditLine, pokeRenameGroup, pokeSaveChance, pokeSaveChanceFromPage, pokeSaveSettingsFromPage, pokeToggleGroup, renderMyPokePage, renderPokePage } from './19-poke.js';
 import { initRecallModule, recallMine, recallSaveChance, recallSaveSettings, toggleRecallEnabled } from './20-recall.js';
 import { backFromQaDetail, backFromQaList, closeQaPanel, initQaModule, openQaDetail, openQaList, openQaPanel, qaAddOption, qaOptionInput, qaPickMine, qaRemoveOption, submitQa } from './21-qa.js';
-import { backFromBackupPage, backupDoExport, backupDoImport, backupToggleCat, openBackupPage } from './22-backup.js';
+import { backFromBackupPage, backupDoExport, backupDoImport, backupToggleCat, backupToggleMedia, openBackupPage } from './22-backup.js';
 import { initAuthGate, logout } from './00-auth.js';
+import { ensureMediaFromDataUrl } from './24-media.js';
 
 export function enqueueTask(fn) {
   return new Promise((resolve, reject) => {
@@ -294,13 +295,26 @@ export async function runCatchUp(onlyCid) {
               let atT = Math.min(lastAt, t);
               if (atT <= baseAt && i === 0) atT = Math.min(t, baseAt + 1);
               lastAt = atT;
-              let type = 'text', content = '';
-              if (useStickers && Math.random() < 0.5) { type='sticker'; content = pick(c.stickers).data; }
+              let type = 'text', content = '', mediaId = '';
+              if (useStickers && Math.random() < 0.5) {
+                type = 'sticker';
+                const st = pick(c.stickers);
+                let mid = st && st.mediaId ? st.mediaId : '';
+                // 旧表情包只有 dataURL：顺手迁移成 mediaId（失败则按旧路径发送）
+                if (!mid && st && typeof st.data === 'string') {
+                  try {
+                    mid = await ensureMediaFromDataUrl(st.data);
+                    if (mid) { st.mediaId = mid; delete st.data; }
+                  } catch (e) {}
+                }
+                if (mid) mediaId = mid;
+                else content = (st && st.data) || '';
+              }
               else if (cards.length) { type='text'; content = await applyNickname(pick(cards).content, c); }
               else continue;
               const replyTo = Math.random() < 0.5 ? pickQuoteId(c) : null;
               c.messages.push({
-                id: uid(), from:'other', type, content,
+                id: uid(), from:'other', type, content, mediaId: mediaId || undefined,
                 time: atT, replyTo, snapshot: null,
                 read: true, readAt: atT, replyAt: 0, replied: true
               });
@@ -909,6 +923,7 @@ window.divineToInspiration = divineToInspiration;
 window.openBackupPage = openBackupPage;
 window.backFromBackupPage = backFromBackupPage;
 window.backupToggleCat = backupToggleCat;
+window.backupToggleMedia = backupToggleMedia;
 window.backupDoExport = backupDoExport;
 window.backupDoImport = backupDoImport;
 window.drawDivine = drawDivine;
@@ -965,6 +980,7 @@ window.pickDIYImage = pickDIYImage;
 window.pickMoodEmoji = pickMoodEmoji;
 window.pickMoodRole = pickMoodRole;
 window.previewImg = previewImg;
+window.previewImgEl = previewImgEl;
 window.promptTodoAdd = promptTodoAdd;
 window.quickAddMyStickers = quickAddMyStickers;
 window.quoteReply = quoteReply;

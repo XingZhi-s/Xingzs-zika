@@ -6,6 +6,7 @@ import { renderLetterList } from './05-call-letter.js';
 import { openContactSetting, renderContactSettingsList, renderMyStickersGrid, renderStickerPanel, renderThemeUI } from './06-ui.js';
 import { renderHomeAvatar, renderStorageStats, renderTodos } from './07-diy-todo.js';
 import { BUILTIN_CARDS } from './23-builtin-cards.js';
+import { resetMediaSession } from './24-media.js';
 
 // ============ 我的资料读写 ============
 export async function getMe() {
@@ -602,6 +603,8 @@ export function exitChatMode() {
   delete state.replyRounds[prevId];
   state.chatTypingState[prevId] = false;
   state.currentContactId = null;
+  // 离开会话：释放已渲染图片的 objectURL，避免常驻内存
+  resetMediaSession();
   for (const k in state.chatTimers) { clearTimeout(state.chatTimers[k]); delete state.chatTimers[k]; }
   // 切换空态显示
   const isDesktop = window.matchMedia('(min-width: 900px)').matches;
@@ -752,6 +755,8 @@ export function backFromChat() {
   const prevId = state.currentContactId;
   if (prevId) { cancelRoundTimers(prevId); delete state.replyRounds[prevId]; state.chatTypingState[prevId] = false; }
   state.currentContactId = null;
+  // 离开会话：释放已渲染图片的 objectURL
+  resetMediaSession();
   for (const k in state.chatTimers) { clearTimeout(state.chatTimers[k]); delete state.chatTimers[k]; }
   if (wasDesktop) {
     // 电脑端：回到空态

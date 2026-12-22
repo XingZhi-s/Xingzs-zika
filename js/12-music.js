@@ -716,9 +716,28 @@ export async function musicDelete(id) {
 }
 
 /* ============ 初始化 ============ */
+// 备份导入后重新读取音量 / 循环设置并立即生效
+export async function syncMusicSettingsFromDB() {
+  try {
+    const s = await dbGet('meta', SETTINGS_KEY);
+    const a = audioEl();
+    if (s) {
+      if (typeof s.volume === 'number') {
+        if (a) a.volume = Math.max(0, Math.min(1, s.volume));
+        const vol = $('music-volume');
+        if (vol) vol.value = String(Math.round(Math.max(0, Math.min(1, s.volume)) * 100));
+      }
+      _loop = !!s.loop;
+    }
+    if (a) a.loop = _loop;
+    $('music-loop-btn') && $('music-loop-btn').classList.toggle('on', _loop);
+  } catch (e) {}
+}
+
 export async function initMusicModule() {
   if (_inited) return;
   _inited = true;
+  window.__applyMusicSettingsFromDB = syncMusicSettingsFromDB;
   initMusicMiniDrag();
   const a = audioEl();
   if (!a) return;

@@ -338,6 +338,22 @@ function pushIncoming(cid, name, items) {
 }
 
 /* ============ 初始化 ============ */
+// 备份导入后重新读取开关并立即生效（内存状态与 DB 保持一致）
+export async function syncBackgroundSettingsFromDB() {
+  try {
+    const r = await dbGet('meta', NOTIFY_KEY);
+    if (r) _enabled = !!r.enabled;
+  } catch (e) {}
+  try {
+    const k = await dbGet('meta', KEEPALIVE_KEY);
+    _keepEnabled = !(k && k.enabled === false);
+  } catch (e) { _keepEnabled = true; }
+  renderNotifyState();
+  renderKeepAliveState();
+  if (_keepEnabled) startKeepAlive();
+  else releaseKeepAlive();
+  if (_enabled && permissionGranted()) ensureSW();
+}
 export async function initBackgroundModule() {
   let stored = false;
   try {
@@ -378,6 +394,7 @@ export async function initBackgroundModule() {
   window.renderNotifyState = renderNotifyState;
   window.toggleKeepAlive = toggleKeepAlive;
   window.renderKeepAliveState = renderKeepAliveState;
+  window.__applyBackgroundSettingsFromDB = syncBackgroundSettingsFromDB;
   window.__notifyIncoming = pushIncoming;
   window.__notifyActive = () => _enabled && permissionGranted();
   // 仅测试/排查用：查看保活音频与限流状态，不参与业务

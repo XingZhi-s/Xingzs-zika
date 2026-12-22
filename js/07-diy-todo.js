@@ -1,7 +1,8 @@
 // 依赖：06-ui.js
 import { DEFAULT_AVATAR, DIY_SECTIONS, state, uid } from './01-state.js';
-import { $, compressImage, confirmDialog, escapeAttr, escapeHtml, estimateSizeMB, hexWithAlpha, inputDialog, now, toast } from './02-core.js';
+import { $, compressImage, confirmDialog, escapeAttr, escapeHtml, hexWithAlpha, inputDialog, now, toast } from './02-core.js';
 import { backFromApp, getAllContacts, getMe, getTheme, openPage, saveTheme } from './03-data.js';
+import { sumMediaBytes } from './24-media.js';
 
 /* ============ 手机首页：自主文本 + 装饰贴纸 ============ */
 export async function saveHomeFreeText(el) {
@@ -886,9 +887,11 @@ export async function renderStorageStats() {
       if (m.type === 'image' && m.content) bigStr += m.content;
     }
   }
-  const mb = estimateSizeMB(bigStr);
+  // 图片/表情包二进制在 media 表，独立累加（消息里只剩 mediaId 引用）
+  const mediaBytes = await sumMediaBytes();
+  const totalMb = ((new Blob([bigStr]).size + mediaBytes) / 1024 / 1024).toFixed(2);
   if ($('ss-chat')) $('ss-chat').textContent = chatCount;
   if ($('ss-cards')) $('ss-cards').textContent = cardCount;
   if ($('ss-stickers')) $('ss-stickers').textContent = stickerCount;
-  if ($('ss-size')) $('ss-size').textContent = mb;
+  if ($('ss-size')) $('ss-size').textContent = totalMb;
 }

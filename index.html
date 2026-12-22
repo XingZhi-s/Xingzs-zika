@@ -1228,12 +1228,23 @@ a { text-decoration:none; color:inherit; }
 .msg-quote-img { max-width:80px; max-height:80px; border-radius:4px; }
 .msg-img { max-width:220px; max-height:280px; border-radius:12px; cursor:pointer; }
 .msg-sticker { max-width:140px; max-height:180px; border-radius:8px; }
+/* 媒体图片：objectURL 装载前的占位底色；引用缺失时用文字兜底，不出现裂图 */
+img[data-media-id]:not([src]) { min-width:40px; min-height:40px; background:#eef1f7; }
+.msg-media-missing { display:inline-flex; align-items:center; justify-content:center; min-width:96px; min-height:44px; padding:8px 14px; border-radius:10px; background:#eef1f7; color:#8496b3; font-size:12px; border:1px dashed #d5dcea; }
 .msg-time { font-size:10px; color:var(--text-secondary); padding:0 4px; }
 .msg-read { font-size:10px; color:var(--text-secondary); padding:0 4px; }
 /* 对方消息小字：夹在气泡与时间戳之间，比时间戳再小一号；只占 meta 行，不外扩气泡 */
 .msg-row.other:not(.msg-center) .msg-meta.has-intent { flex-direction:column; align-items:flex-start; gap:1px; max-width:100%; }
-.msg-intent { display:flex; align-items:center; gap:10px; max-width:100%; padding:0 4px; font-size:9px; line-height:1.25; color:var(--text-secondary); opacity:.85; white-space:nowrap; overflow:hidden; }
-.msg-intent > span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.msg-intent { display:flex; align-items:center; gap:6px; max-width:100%; padding:0 2px; font-size:9px; line-height:1.25; color:var(--text-primary); white-space:nowrap; overflow:hidden; }
+/* 小字对比处理：主题色半透明胶囊底 + 轻阴影，保证在任意聊天背景上都读得清 */
+.msg-intent > span { display:inline-flex; align-items:center; min-width:0; padding:1px 7px; border-radius:999px;
+  background:linear-gradient(var(--theme-light), var(--theme-light)), rgba(255,255,255,0.88);
+  border:1px solid color-mix(in srgb, var(--theme-color) 22%, transparent);
+  box-shadow:0 1px 3px rgba(15,23,42,0.18);
+  font-weight:500;
+  text-shadow:0 1px 0 rgba(255,255,255,0.9);
+  -webkit-backdrop-filter:blur(4px); backdrop-filter:blur(4px);
+  overflow:hidden; text-overflow:ellipsis; }
 .msg-choice { padding:12px 14px; background:var(--theme-light); border-radius:14px; margin-top:6px; font-size:13px; display:flex; flex-direction:column; gap:10px; }
 .msg-choice-question { font-weight:700; margin:0; color:var(--theme-color); font-size:14px; display:flex; align-items:flex-start; gap:6px; }
 .msg-choice-question svg { flex-shrink:0; margin-top:2px; }
@@ -2022,7 +2033,7 @@ input[type=color] { width:44px; height:44px; border:2px solid var(--border-color
 .wallet-shared-row .wc-bal-input::-webkit-outer-spin-button,
 .wallet-shared-row .wc-bal-input::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
 .wc-bal-input { -moz-appearance:textfield; }
-.msg-row.msg-seq-wait { opacity:0; transform:translateY(10px); }
+.msg-row.msg-seq-wait { display:none; }
 .msg-row.msg-seq-in { animation:msgSeqIn .3s cubic-bezier(.22,.61,.36,1) both; }
 @keyframes msgSeqIn { from { opacity:0; transform:translateY(10px); } to { opacity:1; transform:none; } }
 .wallet-shared-head .ws-arrow { margin-left:auto; stroke:var(--text-secondary); transition:transform .18s; }
@@ -3041,7 +3052,7 @@ input[type=color] { width:44px; height:44px; border:2px solid var(--border-color
 
         <div class="cs-card" style="margin:0 16px 16px;">
           <div class="section-title">导出数据</div>
-          <div style="font-size:13px;color:var(--text-secondary);line-height:1.7;margin-bottom:10px;">把数据按类别导出为 JSON 备份。只写入勾选的类别，不包含字卡使用统计、音乐音频和图片。</div>
+          <div style="font-size:13px;color:var(--text-secondary);line-height:1.7;margin-bottom:10px;">把数据按类别导出为 JSON 备份。各联系人的概率与开关、我的资料 / 主题美化 / 全局设置始终包含，不受勾选影响；图片类（头像、表情包、聊天图片、背景图、DIY 图片）、音乐音频和字卡使用统计不导出。</div>
           <button class="btn" style="width:100%;" onclick="openBackupPage()"><svg class="i i-sm" style="margin-right:6px;fill:none;stroke:#fff;"><use href="#icon-download"/></svg> 打开导出数据</button>
         </div>
 

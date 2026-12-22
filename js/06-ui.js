@@ -12,6 +12,7 @@ import { runCatchUp } from './08-main.js';
 import { getMyAvatarFor } from './18-my-avatar.js';
 import { getPokeSectionHtml } from './19-poke.js';
 import { getRecallSectionHtml } from './20-recall.js';
+import { ensureMediaFromDataUrl, hydrateMedia, migrateStickers } from './24-media.js';
 
 // ============ ME 页功能 ============
 export async function updateMyAvatar(input) {
@@ -38,17 +39,25 @@ export async function editMyName() {
   renderMeBrief();
 }
 export function openMyStickers() { openPage('page-my-stickers'); }
+// 表情包缩略图：新结构 mediaId 走 objectURL 懒加载，旧 dataURL 原样显示
+function stickerImgHtml(s) {
+  if (s && s.mediaId) return `<img data-media-id="${escapeHtml(s.mediaId)}" data-media-fallback="[表情包]" alt="">`;
+  return `<img src="${escapeHtml((s && s.data) || '')}" alt="">`;
+}
 export async function renderMyStickersGrid() {
   const m = await getMe();
+  // 旧 dataURL 表情包：首次渲染时顺手迁移成 mediaId（失败保持原样）
+  if (await migrateStickers(m.stickers)) await saveMe(m);
   const list = m.stickers || [];
   const grid = $('my-stickers-grid');
   if (!grid) return;
   if (!list.length) { grid.innerHTML = `<div class="empty" style="grid-column:1/-1;">还没有表情包，点击右上角 ＋ 添加</div>`; return; }
   grid.innerHTML = list.map(s => `<div class="sticker-mgr-item">
-    <img src="${escapeHtml(s.data)}" alt="">
+    ${stickerImgHtml(s)}
     <button class="del" onclick="deleteMySticker('${escapeHtml(s.id)}')"><svg class="i i-sm"><use href="#icon-close"/></svg></button>
     ${s.name ? `<div class="name">${escapeHtml(s.name)}</div>` : ''}
   </div>`).join('');
+  hydrateMedia(grid);
 }
 export async function deleteMySticker(id) {
   if (!await confirmDialog('删除这张表情包？')) return;
@@ -63,14 +72,23 @@ export async function addMyStickers(input) {
   input.value = '';
   const m = await getMe();
   m.stickers = m.stickers || [];
-  const existSet = new Set(m.stickers.map(s => s.data));
+  await migrateStickers(m.stickers); // 先统一成 mediaId，便于按内容去重
+  const existSet = new Set(m.stickers.map(s => s.mediaId).filter(Boolean));
   let added = 0, dup = 0;
   for (const f of files) {
     try {
       const d = await compressSticker(f);
-      if (existSet.has(d)) { dup++; continue; }
-      m.stickers.push({ id: uid(), name:'', data: d });
-      existSet.add(d);
+      let mid = '';
+      try { mid = await ensureMediaFromDataUrl(d); } catch (e) {}
+      if (mid) {
+        if (existSet.has(mid)) { dup++; continue; }
+        m.stickers.push({ id: uid(), name:'', mediaId: mid });
+        existSet.add(mid);
+      } else {
+        // 入库失败退回旧结构，功能不受影响
+        if (m.stickers.some(s => s.data === d)) { dup++; continue; }
+        m.stickers.push({ id: uid(), name:'', data: d });
+      }
       added++;
     } catch(e) {}
   }
@@ -85,15 +103,22 @@ export async function quickAddMyStickers(input) {
 }
 export async function renderStickerPanel() {
   const m = await getMe();
+  if (await migrateStickers(m.stickers)) await saveMe(m);
   const list = m.stickers || [];
   const grid = $('sticker-panel-grid');
   if (!grid) return;
   if (!list.length) { grid.innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:20px;color:var(--text-secondary);">还没有表情包，先添加吧</div>`; return; }
-  grid.innerHTML = list.map(s => `<div class="sticker-item" onclick="sendStickerAndClose('${encodeURIComponent(s.data)}')"><img src="${escapeHtml(s.data)}" alt=""></div>`).join('');
+  grid.innerHTML = list.map(s => {
+    const act = s.mediaId
+      ? `sendStickerAndClose('${escapeHtml(s.mediaId)}')`
+      : `sendStickerAndClose(decodeURIComponent('${encodeURIComponent((s && s.data) || '')}'))`;
+    return `<div class="sticker-item" onclick="${act}">${stickerImgHtml(s)}</div>`;
+  }).join('');
+  hydrateMedia(grid);
 }
-export async function sendStickerAndClose(encData) {
+export async function sendStickerAndClose(arg) {
   closeStickerPanel();
-  await sendStickerMessage(decodeURIComponent(encData));
+  await sendStickerMessage(String(arg || ''));
 }
 // A15：表情面板可随时关闭（再点表情按钮 / 点外部 / 关闭按钮 / Esc），不发送任何消息
 let _stickerDocBound = false;
@@ -1177,6 +1202,7 @@ export async function renderStkLibGrid(tab, cid) {
   if (activeTab === 'mine') {
     const m = await getMe();
     if (state.currentStkLibTab !== activeTab) return;
+    if (await migrateStickers(m.stickers)) await saveMe(m);
     const label = $('stk-lib-label');
     if (label) label.textContent = '我的表情包';
     list = (m.stickers || []).map(s => ({...s, _owner:'me'}));
@@ -1184,16 +1210,18 @@ export async function renderStkLibGrid(tab, cid) {
     const c = await getContact(targetCid);
     if (state.currentStkLibTab !== activeTab || state.currentContactSettingId !== targetCid) return;
     if (!c) { grid.innerHTML = `<div class="empty" style="grid-column:1/-1;">还没有选择联系人</div>`; return; }
+    if (await migrateStickers(c.stickers)) await saveContact(c);
     const label = $('stk-lib-label');
     if (label) label.textContent = c.name; // 单库标题就是该联系人名字
     list = (c.stickers || []).map(s => ({...s, _owner:'contact'}));
   }
   if (!list.length) { grid.innerHTML = `<div class="empty" style="grid-column:1/-1;">还没有表情包</div>`; return; }
   grid.innerHTML = list.map(s => `<div class="sticker-mgr-item">
-    <img src="${escapeHtml(s.data)}" alt="">
+    ${stickerImgHtml(s)}
     <button class="del" onclick="deleteLibSticker('${escapeHtml(s.id)}','${s._owner}')"><svg class="i i-sm"><use href="#icon-close"/></svg></button>
     ${s.name ? `<div class="name">${escapeHtml(s.name)}</div>` : ''}
   </div>`).join('');
+  hydrateMedia(grid);
 }
 export async function deleteLibSticker(id, owner) {
   if (!await confirmDialog('删除这张表情包？')) return;
@@ -1220,26 +1248,44 @@ export async function addLibStickers(input) {
   if (tab === 'mine') {
     const m = await getMe();
     m.stickers = m.stickers || [];
-    const ex = new Set(m.stickers.map(s => s.data));
+    await migrateStickers(m.stickers);
+    const ex = new Set(m.stickers.map(s => s.mediaId).filter(Boolean));
     for (const f of files) {
       try {
         const d = await compressSticker(f);
-        if (ex.has(d)) { dup++; continue; }
-        m.stickers.push({ id: uid(), name:'', data:d });
-        ex.add(d); added++;
+        let mid = '';
+        try { mid = await ensureMediaFromDataUrl(d); } catch (e) {}
+        if (mid) {
+          if (ex.has(mid)) { dup++; continue; }
+          m.stickers.push({ id: uid(), name:'', mediaId: mid });
+          ex.add(mid);
+        } else {
+          if (m.stickers.some(s => s.data === d)) { dup++; continue; }
+          m.stickers.push({ id: uid(), name:'', data: d });
+        }
+        added++;
       } catch(e) {}
     }
     await saveMe(m);
   } else {
     const c = await getContact(cid); if (!c) return;
     c.stickers = c.stickers || [];
-    const ex = new Set(c.stickers.map(s => s.data));
+    await migrateStickers(c.stickers);
+    const ex = new Set(c.stickers.map(s => s.mediaId).filter(Boolean));
     for (const f of files) {
       try {
         const d = await compressSticker(f);
-        if (ex.has(d)) { dup++; continue; }
-        c.stickers.push({ id: uid(), name:'', data:d });
-        ex.add(d); added++;
+        let mid = '';
+        try { mid = await ensureMediaFromDataUrl(d); } catch (e) {}
+        if (mid) {
+          if (ex.has(mid)) { dup++; continue; }
+          c.stickers.push({ id: uid(), name:'', mediaId: mid });
+          ex.add(mid);
+        } else {
+          if (c.stickers.some(s => s.data === d)) { dup++; continue; }
+          c.stickers.push({ id: uid(), name:'', data: d });
+        }
+        added++;
       } catch(e) {}
     }
     await saveContact(c);

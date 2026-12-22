@@ -5,6 +5,7 @@ import { applyNickname, clearContactUnread, getContact, getContactCardPool, getC
 import { recordCardUsage } from './17-card-usage.js';
 import { getMyAvatarFor } from './18-my-avatar.js';
 import { openPokePanel } from './19-poke.js';
+import { beginMediaSession, ensureMediaFromDataUrl, hydrateMedia, releaseMediaIn } from './24-media.js';
 
 /* =======================================================================
    对方消息小字「指向·X　意图·Y」的意图池（加词改这里即可）
@@ -70,6 +71,42 @@ async function ensureMsgIntents(c) {
   } catch (e) { /* 落库失败不阻塞渲染，下次渲染会再次补掷 */ }
 }
 
+// ============ 旧消息懒迁移：dataURL → media 表 ============
+// 首次渲染时顺手把旧 dataURL 抽成 Blob 入表并换引用；任一步失败都保留原 dataURL，不影响显示。
+const _mediaMigrating = new Set();
+function migrateLegacyMessage(cid, m) {
+  const key = cid + ':' + m.id;
+  if (_mediaMigrating.has(key)) return;
+  _mediaMigrating.add(key);
+  (async () => {
+    try {
+      const id = await ensureMediaFromDataUrl(m.content);
+      if (!id) return;
+      await dbUpdate('contacts', cid, (stored) => {
+        if (!stored || !Array.isArray(stored.messages)) return undefined;
+        const t = stored.messages.find(x => x && x.id === m.id);
+        // 只在仍是同一条旧 dataURL 消息时替换，避免覆盖并发修改
+        if (!t || t.mediaId || t.content !== m.content) return undefined;
+        t.mediaId = id;
+        t.content = '';
+        return stored;
+      });
+    } catch (e) { /* 迁移失败：继续按旧 dataURL 显示，下次渲染再试 */ }
+    finally { _mediaMigrating.delete(key); }
+  })();
+}
+function scheduleLegacyMedia(cid, list) {
+  if (!cid || !list) return;
+  setTimeout(() => {
+    for (const m of list) {
+      if (!m || (m.type !== 'image' && m.type !== 'sticker')) continue;
+      if (m.mediaId) continue;
+      if (typeof m.content !== 'string' || m.content.indexOf('data:') !== 0) continue;
+      migrateLegacyMessage(cid, m);
+    }
+  }, 0);
+}
+
 // ============ 聊天消息渲染（支持懒加载：最后50条，往上滑加载更多） ============
 export async function renderChatMessages(contactId, scrollToBottom=false) {
   // 切换联系人时清空引用条（同一联系人刷新不动）
@@ -86,15 +123,23 @@ export async function renderChatMessages(contactId, scrollToBottom=false) {
   const showCount = Math.min(msgs.length, lmState.pageSize);
   const slice = msgs.slice(msgs.length - showCount);
   const contactName = c.name;
+  // 联系人对我的专属称呼（未设置时为空，小字回退「你」）
+  const nickForMe = (c.settings && c.settings.myNickname) || '';
   const myAvatar = myAv || (me && me.avatar) || DEFAULT_AVATAR;
   const otherAvatar = c.avatar || DEFAULT_AVATAR;
-  const html = slice.map(m => renderMsg(m, contactId, contactName, msgs, myAvatar, otherAvatar, state._animMsgId)).join('');
+  const html = slice.map(m => renderMsg(m, contactId, contactName, msgs, myAvatar, otherAvatar, state._animMsgId, nickForMe)).join('');
   // 输入中提示（对方正在输入）：typing-dots 包裹在真实的对方气泡里
   let typingHtml = '';
   if (state.chatTypingState[contactId]) {
     typingHtml = `<div class="msg-row other" data-type="_typing"><img class="msg-avatar" src="${escapeHtml(otherAvatar)}" alt=""><div class="msg-wrap"><div class="msg-bubble msg-typing"><span class="msg-typing-text">${escapeHtml(contactName)}正在输入</span><span class="typing-dots"><span></span><span></span><span></span></span></div></div></div>`;
   }
+  // 媒体图片：切换会话先释放上一会话的 objectURL；同一会话重渲染不重置。
+  // 放在替换 DOM 之前，避免旧图先被清空导致闪白
+  beginMediaSession(contactId);
+  releaseMediaIn(box);
   box.innerHTML = html + typingHtml;
+  hydrateMedia(box);
+  scheduleLegacyMedia(contactId, slice);
   state._animMsgId = null;
   // 加载更多按钮
   if (showCount < msgs.length) {
@@ -125,6 +170,7 @@ export async function renderChatIncremental(contactId, opts = {}) {
   const allowSeq = opts.animate !== false;
   const box = $('chat-messages');
   if (!box) return;
+  beginMediaSession(contactId);
   const [c, me, myAv] = await Promise.all([getContact(contactId), getMe(), getMyAvatarFor(contactId)]);
   if (!c) return;
   await ensureMsgIntents(c);
@@ -133,6 +179,8 @@ export async function renderChatIncremental(contactId, opts = {}) {
   const showCount = Math.min(msgs.length, lmState.pageSize);
   const slice = msgs.slice(msgs.length - showCount);
   const contactName = c.name;
+  // 联系人对我的专属称呼（未设置时为空，小字回退「你」）
+  const nickForMe = (c.settings && c.settings.myNickname) || '';
   const myAvatar = myAv || (me && me.avatar) || DEFAULT_AVATAR;
   const otherAvatar = c.avatar || DEFAULT_AVATAR;
 
@@ -149,8 +197,8 @@ export async function renderChatIncremental(contactId, opts = {}) {
   for (const el of Array.from(box.querySelectorAll('.msg-row[data-msgid]'))) map.set(el.dataset.msgid, el);
   const hadNodes = map.size > 0;
   const keep = new Set(slice.map(m => m.id));
-  // 删除已不存在的消息节点
-  for (const [id, el] of map) if (!keep.has(id)) { el.remove(); map.delete(id); }
+  // 删除已不存在的消息节点（先释放其媒体对象 URL）
+  for (const [id, el] of map) if (!keep.has(id)) { releaseMediaIn(el); el.remove(); map.delete(id); }
   // 更新已读文案 + 缺失节点按真实时间位置插入
   const typingRow = box.querySelector('[data-type="_typing"]');
   let inserted = 0;
@@ -166,9 +214,9 @@ export async function renderChatIncremental(contactId, opts = {}) {
         || (m.type === 'qa' && (old.dataset.type !== 'qa' || old.dataset.revealed !== qaRevealed || old.dataset.qaMine !== qaMine));
       if (needReplace) {
         const rt = document.createElement('div');
-        rt.innerHTML = renderMsg(m, contactId, contactName, msgs, myAvatar, otherAvatar, null).trim();
+        rt.innerHTML = renderMsg(m, contactId, contactName, msgs, myAvatar, otherAvatar, null, nickForMe).trim();
         const rn = rt.firstElementChild;
-        if (rn) { box.replaceChild(rn, old); map.set(m.id, rn); }
+        if (rn) { releaseMediaIn(old); box.replaceChild(rn, old); map.set(m.id, rn); }
         continue;
       }
       const rl = old.querySelector('.msg-read');
@@ -176,7 +224,7 @@ export async function renderChatIncremental(contactId, opts = {}) {
       continue;
     }
     const tpl = document.createElement('div');
-    tpl.innerHTML = renderMsg(m, contactId, contactName, msgs, myAvatar, otherAvatar, state._animMsgId).trim();
+    tpl.innerHTML = renderMsg(m, contactId, contactName, msgs, myAvatar, otherAvatar, state._animMsgId, nickForMe).trim();
     const node = tpl.firstElementChild;
     if (!node) continue;
     let nextEl = null;
@@ -197,20 +245,28 @@ export async function renderChatIncremental(contactId, opts = {}) {
     }
   } else if (typingRow) typingRow.remove();
 
+  // 新增节点里的媒体图片：只装载视口内的；旧 dataURL 消息顺手迁移
+  hydrateMedia(box);
+  scheduleLegacyMedia(contactId, slice);
+
   // 多条回复逐条呈现：仅本次新增的对方消息，按 400–700ms 依次淡入上移
   if (allowSeq && hadNodes && inserted) {
     const seq = newNodes.filter(x => x.m.from === 'other' && x.m.type !== 'redpacket' && x.m.type !== 'transfer' && x.m.type !== 'poke' && !x.m.recalled);
     if (seq.length > 1) {
-      for (const x of seq) x.node.classList.add('msg-seq-wait');
+      // 第一条立即出现；其余未到时间的行先不占位（.msg-seq-wait 为 display:none），
+      // 避免先整批插入再逐个揭示，导致消息之间留下空白格
+      for (let i = 1; i < seq.length; i++) seq[i].node.classList.add('msg-seq-wait');
       let delay = 0;
       for (const x of seq) {
         setTimeout(() => {
           if (!x.node.isConnected) return;
+          const b = $('chat-messages');
+          // 揭示前先判断是否贴底：未揭示的行不参与布局，揭示后高度才增长
+          const nearBottom = b ? (b.scrollHeight - b.scrollTop - b.clientHeight < 80) : false;
           x.node.classList.remove('msg-seq-wait');
           x.node.classList.add('msg-seq-in');
           setTimeout(() => { if (x.node.isConnected) x.node.classList.remove('msg-seq-in'); }, 380);
-          const b = $('chat-messages');
-          if (b && b.scrollHeight - b.scrollTop - b.clientHeight < 80) b.scrollTop = b.scrollHeight;
+          if (b && nearBottom) b.scrollTop = b.scrollHeight;
         }, delay);
         delay += randInt(400, 700);
       }
@@ -250,7 +306,16 @@ export async function renderChatIncremental(contactId, opts = {}) {
     if (await clearContactUnread(contactId)) renderContacts();
   }
 }
-export function renderMsg(m, contactId, contactName, allMsgs, myAvatar, otherAvatar, animId) {
+// 媒体图片：有 mediaId → 交给 objectURL 懒加载；旧 dataURL → 原样显示；引用缺失 → 文字占位
+function mediaImgHtml(m, cls, kind, clickJs) {
+  const mid = m && m.mediaId;
+  const raw = (m && typeof m.content === 'string') ? m.content : '';
+  const fb = kind === 'sticker' ? '[表情包不可用]' : '[图片不可用]';
+  if (mid) return `<img class="${cls}" data-media-id="${escapeHtml(mid)}" data-media-fallback="${fb}" alt=""${clickJs ? ` onclick="${clickJs}"` : ''}>`;
+  if (/^data:/i.test(raw)) return `<img class="${cls}" src="${escapeHtml(raw)}" alt=""${clickJs ? ` onclick="${clickJs}"` : ''}>`;
+  return `<span class="msg-media-missing">${fb}</span>`;
+}
+export function renderMsg(m, contactId, contactName, allMsgs, myAvatar, otherAvatar, animId, nickForMe) {
   const isMe = m.from === 'me';
   // 拍一拍系统提示行：居中细字，不是聊天气泡
   if (m.type === 'poke') {
@@ -365,8 +430,8 @@ export function renderMsg(m, contactId, contactName, allMsgs, myAvatar, otherAva
       const refMe = ref.from === 'me';
       let refContent = '';
       if (ref.type === 'text') refContent = `<span class="multi-ellipsis">${escapeHtml(ref.content)}</span>`;
-      else if (ref.type === 'image') refContent = `<img class="msg-quote-img" src="${escapeHtml(ref.content)}" alt="" onclick="event.stopPropagation();previewImg('${escapeHtml(ref.content)}')">`;
-      else if (ref.type === 'sticker') refContent = `<img class="msg-quote-img" src="${escapeHtml(ref.content)}" alt="" onclick="event.stopPropagation();previewImg('${escapeHtml(ref.content)}')">`;
+      else if (ref.type === 'image') refContent = mediaImgHtml(ref, 'msg-quote-img', 'image', 'event.stopPropagation();previewImgEl(this)');
+      else if (ref.type === 'sticker') refContent = mediaImgHtml(ref, 'msg-quote-img', 'sticker', 'event.stopPropagation();previewImgEl(this)');
       else if (ref.type === 'choice') refContent = `<span><svg class="i i-sm"><use href="#icon-target"/></svg> ${escapeHtml(ref.choice.question)}</span>`;
       else if (ref.type === 'reminder') refContent = `<span><svg class="i i-sm"><use href="#icon-bell"/></svg> ${escapeHtml((ref.reminder && ref.reminder.text) || ref.content)}</span>`;
       else if (ref.type === 'musicInvite') refContent = `<span><svg class="i i-sm"><use href="#icon-headphones"/></svg> 一起听 · ${escapeHtml((ref.musicInvite && ref.musicInvite.trackName) || '本地歌曲')}</span>`;
@@ -376,8 +441,8 @@ export function renderMsg(m, contactId, contactName, allMsgs, myAvatar, otherAva
   // 内容
   let contentHtml = '';
   if (m.type === 'text') contentHtml = `<div class="msg-bubble">${escapeHtml(m.content).replace(/\n/g,'<br>')}</div>`;
-  else if (m.type === 'image') contentHtml = `<img class="msg-img" src="${escapeHtml(m.content)}" alt="" onclick="previewImg('${escapeHtml(m.content)}')">`;
-  else if (m.type === 'sticker') contentHtml = `<img class="msg-sticker" src="${escapeHtml(m.content)}" alt="">`;
+  else if (m.type === 'image') contentHtml = mediaImgHtml(m, 'msg-img', 'image', 'previewImgEl(this)');
+  else if (m.type === 'sticker') contentHtml = mediaImgHtml(m, 'msg-sticker', 'sticker', '');
   else if (m.type === 'choice') {
     const ch = m.choice || {};
     const opts = ch.options || [];
@@ -478,8 +543,12 @@ export function renderMsg(m, contactId, contactName, allMsgs, myAvatar, otherAva
   const timeHtml = `<div class="msg-time">${formatTime(m.time)}</div>`;
   const readHtml = isMe ? `<div class="msg-read">${m.read ? '已读' : '未读'}</div>` : '';
   // 对方消息：气泡下方、时间戳上方多一行更小的「指向·X　意图·Y」，只读已存下的 m.intent，不重掷
+  // 指向·你 → 联系人对我的专属称呼（未设置回退「你」）；指向·我 → 联系人自己的名字（未设置回退「我」）
+  const intentTo = m.intent
+    ? (m.intent.to === '你' ? (nickForMe || '你') : (contactName || '我'))
+    : '';
   const intentHtml = (!isMe && m.intent && m.intent.text)
-    ? `<div class="msg-intent"><span>指向·${escapeHtml(m.intent.to)}</span><span>意图·${escapeHtml(m.intent.text)}</span></div>`
+    ? `<div class="msg-intent"><span>指向·${escapeHtml(intentTo)}</span><span>意图·${escapeHtml(m.intent.text)}</span></div>`
     : '';
   const avImg = isMe
     ? `<img class="msg-avatar" src="${escapeHtml(myAvatar||DEFAULT_AVATAR)}" alt="">`
@@ -514,6 +583,12 @@ export function jumpToMsg(id) {
 export function previewImg(src) {
   $('img-preview-img').src = src;
   $('img-preview').classList.remove('hide');
+}
+// 图片元素直接预览：mediaId 用 objectURL 上屏，旧 dataURL 用自身 src
+export function previewImgEl(el) {
+  if (!el) return;
+  const src = el.currentSrc || el.src;
+  if (src) previewImg(src);
 }
 export function closeImgPreview() { $('img-preview').classList.add('hide'); }
 
@@ -700,11 +775,22 @@ export async function sendImageMessage(input) {
   input.value = '';
   try {
     const data = await compressImage(file);
-    await sendMessageCore({ type:'image', content:data, replyTo: null });
+    // 内容寻址：先按内容哈希入媒体表，消息只留 mediaId；哈希/入库失败则退回旧 dataURL
+    let mediaId = '';
+    try { mediaId = await ensureMediaFromDataUrl(data); } catch (e) {}
+    await sendMessageCore({ type:'image', content: mediaId ? '' : data, mediaId, replyTo: null });
   } catch (e) { toast('图片处理失败'); }
 }
-export async function sendStickerMessage(data) {
-  await sendMessageCore({ type:'sticker', content:data, replyTo: null });
+// 参数可传 mediaId（新）或 dataURL（兼容旧调用）
+export async function sendStickerMessage(mediaIdOrData) {
+  const v = String(mediaIdOrData || '');
+  if (v.indexOf('data:') === 0) {
+    let mediaId = '';
+    try { mediaId = await ensureMediaFromDataUrl(v); } catch (e) {}
+    await sendMessageCore({ type:'sticker', content: mediaId ? '' : v, mediaId, replyTo: null });
+    return;
+  }
+  await sendMessageCore({ type:'sticker', content:'', mediaId: v, replyTo: null });
 }
 
 /* ============ 表情包回收：对方已读我发的表情包后，按概率收进他自己的表情包库 ============
@@ -749,7 +835,7 @@ export function processStickerRecycle(c, t) {
   const dg = stickerRecycleDelayRange(c);
   let changed = false;
   for (const m of (c.messages || [])) {
-    if (m.from !== 'me' || m.type !== 'sticker' || !m.content || m.recalled || m.recycleDone) continue;
+    if (m.from !== 'me' || m.type !== 'sticker' || (!m.content && !m.mediaId) || m.recalled || m.recycleDone) continue;
     if (!m.read) continue; // 对方没读之前不判定
     if (!m.recycleRolled) {
       m.recycleRolled = true;
@@ -761,8 +847,12 @@ export function processStickerRecycle(c, t) {
     }
     if (m.recycleHit && m.recycleDueAt && at >= m.recycleDueAt) {
       const lib = c.stickers || (c.stickers = []);
-      if (!lib.some(s => s && s.data === m.content)) {
-        lib.push({ id: uid(), name: '', data: m.content });
+      // 同一张图（同一 mediaId）只收一份；旧 dataURL 消息退化为按内容字符串比较
+      const dup = m.mediaId
+        ? lib.some(s => s && s.mediaId === m.mediaId)
+        : lib.some(s => s && s.data === m.content);
+      if (!dup) {
+        lib.push(m.mediaId ? { id: uid(), name: '', mediaId: m.mediaId } : { id: uid(), name: '', data: m.content });
       }
       m.recycleDone = true;
       changed = true;
@@ -848,8 +938,21 @@ export async function appendReplyMessages(c, anchor, count, atTime) {
   for (let i = 0; i < total; i++) {
     if (!cards.length && !stickers.length) break;
     const useSticker = stickers.length > 0 && Math.random() < 0.5;
-    let type = 'text', content = '';
-    if (useSticker) { type = 'sticker'; content = pick(stickers).data; }
+    let type = 'text', content = '', mediaId = '';
+    if (useSticker) {
+      type = 'sticker';
+      const st = pick(stickers);
+      let mid = st && st.mediaId ? st.mediaId : '';
+      // 旧表情包只有 dataURL：顺手迁移成 mediaId（失败则按旧路径发送）
+      if (!mid && st && typeof st.data === 'string') {
+        try {
+          mid = await ensureMediaFromDataUrl(st.data);
+          if (mid) { st.mediaId = mid; delete st.data; }
+        } catch (e) {}
+      }
+      if (mid) mediaId = mid;
+      else content = (st && st.data) || '';
+    }
     else if (cards.length) {
       const picked = pick(cards);
       type = 'text';
@@ -862,7 +965,7 @@ export async function appendReplyMessages(c, anchor, count, atTime) {
     if ((c.messages || []).length && Math.random() < 0.5) replyTo = pickQuoteId(c);
     const time = Math.min(now(), base + i * randInt(1000, 3000));
     c.messages.push({
-      id: uid(), from: 'other', type, content,
+      id: uid(), from: 'other', type, content, mediaId: mediaId || undefined,
       time, replyTo, snapshot: null,
       read: true, readAt: time, replyAt: 0, replied: true, replyDone: true
     });
@@ -976,7 +1079,7 @@ export async function sendMessageCore(payload) {
   if (typeof window.__enqueueTask === 'function') return window.__enqueueTask(() => sendMessageCoreInner(payload));
   return sendMessageCoreInner(payload);
 }
-async function sendMessageCoreInner({ type, content, choice, replyTo }) {
+async function sendMessageCoreInner({ type, content, choice, replyTo, mediaId }) {
   const cid = state.currentContactId;
   const c = await getContact(cid);
   if (!c) return;
@@ -990,6 +1093,7 @@ async function sendMessageCoreInner({ type, content, choice, replyTo }) {
   // 1) 记录发送时刻与当时状态（statusId 快照写入消息）
   const msg = {
     id: uid(), from:'me', type, content: content || '', choice: choice || undefined,
+    mediaId: mediaId || undefined,
     time: nowT, replyTo,
     snapshot: null, read: false, readAt: 0, replyAt: 0, replied: false,
     judgement: null, judgeKey: null

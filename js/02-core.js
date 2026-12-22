@@ -13,6 +13,8 @@ export function openDB() {
       if (!d.objectStoreNames.contains('me')) d.createObjectStore('me', { keyPath: 'k' });
       if (!d.objectStoreNames.contains('contacts')) d.createObjectStore('contacts', { keyPath: 'id' });
       if (!d.objectStoreNames.contains('wallet')) d.createObjectStore('wallet', { keyPath: 'k' });
+      // 媒体表：k = 内容哈希（sha256），blob = 图片二进制
+      if (!d.objectStoreNames.contains('media')) d.createObjectStore('media', { keyPath: 'k' });
     };
     req.onsuccess = (e) => { state.db = e.target.result; resolve(state.db); };
     req.onerror = (e) => reject(e.target.error);
@@ -250,7 +252,7 @@ export function estimateSizeMB(str) {
    - 动图：ImageDecoder 逐帧解码（GIF / 动图 WebP / APNG），逐帧编码为 WebP 后
      按 RIFF/ANMF 容器拼成动态 WebP，帧数与每帧时长原样保留
    - 已是合规尺寸（长边 ≤320）的 WebP 直接原样入库，避免二次编码导致体积变大 */
-export function compressSticker(file, maxSide = 320, quality = 0.85) {
+export function compressSticker(file, maxSide = 320, quality = 0.75) {
   return (async () => {
     const src = await readFileAsDataURL(file);
     const img = await loadImgEl(src).catch(() => null);
